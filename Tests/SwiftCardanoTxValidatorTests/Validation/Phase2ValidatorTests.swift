@@ -94,7 +94,7 @@ struct Phase2ValidatorTests {
         // Build the "always succeeds" PlutusV2 script: (lam _ (lam _ (lam _ (con unit ()))))
         let scriptData = try makePlutusV2ScriptData(
             program: DeBruijnProgram(
-                version: (1, 1, 0),
+                version: (1, 0, 0),
                 term: .lambda(
                     parameterName: DeBruijn(0),
                     body: .lambda(
@@ -192,7 +192,7 @@ struct Phase2ValidatorTests {
         let ctx = MockChainContext(protocolParams: pp)
         let scriptData = try makePlutusV2ScriptData(
             program: DeBruijnProgram(
-                version: (1, 1, 0),
+                version: (1, 0, 0),
                 term: .lambda(parameterName: DeBruijn(0), body: .lambda(
                     parameterName: DeBruijn(0),
                     body: .lambda(parameterName: DeBruijn(0), body: .constant(.unit))
@@ -243,7 +243,7 @@ struct Phase2ValidatorTests {
         // Build the "always fails" PlutusV2 script: (lam _ (lam _ (lam _ error)))
         let scriptData = try makePlutusV2ScriptData(
             program: DeBruijnProgram(
-                version: (1, 1, 0),
+                version: (1, 0, 0),
                 term: .lambda(
                     parameterName: DeBruijn(0),
                     body: .lambda(
