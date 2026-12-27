@@ -268,12 +268,13 @@ struct VotingRuleTests {
                     transactionId: txIdStr,
                     govActionIndex: govActionId.govActionIndex,
                     actionType: .parameterChange,
-                    isActive: true
+                    isActive: true,
+                    changesSecurityParameters: false
                 )
             ]
         )
         let issues = try runRule(votingProcedures: vp, context: ctx)
-        #expect(issues.contains { $0.kind == .disallowedVoter })
+        #expect(issues.contains { $0.kind == .disallowedVoter && !$0.isWarning })
     }
 
     @Test("disallowedVoter when SPO votes on TreasuryWithdrawals")

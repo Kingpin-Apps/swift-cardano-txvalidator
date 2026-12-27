@@ -1,3 +1,4 @@
+import CryptoSwift
 import Foundation
 import SwiftCardanoCore
 import SwiftNaCl
@@ -15,6 +16,10 @@ import SwiftNaCl
 ///   certificates require a corresponding vkey witness (Rust: `collect_certificate_witnesses`).
 /// - Voting procedure vkey witness completeness — CC-hot key, DRep key, and SPO voters
 ///   all require a vkey witness (Rust: `collect_vote_witnesses`).
+/// - Bootstrap witness completeness — every Byron spending or collateral input must have
+///   the bootstrap witness that its address commits to. Emits `missingBootstrapWitness`.
+/// - Withdrawal account shape — a withdrawal must name a 29-byte reward account. Emits
+///   `malformedRewardAccount`.
 /// - Withdrawal vkey witness completeness — every key-based withdrawal reward account
 ///   must have a vkey witness.
 /// - Extraneous vkey witnesses (warning) — vkey witnesses not required by any input,
@@ -56,24 +61,6 @@ public struct SignatureRule: ValidationRule {
         }
 
         // -----------------------------------------------------------------------
-        // MARK: 1b. Pre-compute bootstrap witness key hashes
-        // -----------------------------------------------------------------------
-        // Map: blake2b-224(publicKey) hex → index in bootstrapWitnesses
-        var bootstrapKeyHashes: Set<String> = []
-        var bootstrapKeyHashToIndex: [String: Int] = [:]
-        for (i, bw) in bootstrapWitnesses.enumerated() {
-            if let hashBytes = try? Hash().blake2b(
-                data: bw.publicKey,
-                digestSize: 28,
-                encoder: RawEncoder.self
-            ) {
-                let hex = hashBytes.toHex
-                bootstrapKeyHashes.insert(hex)
-                bootstrapKeyHashToIndex[hex] = i
-            }
-        }
-
-        // -----------------------------------------------------------------------
         // MARK: 2. Ed25519 signature verification — vkey witnesses
         // -----------------------------------------------------------------------
         // The signed message is the transaction id: Blake2b-256 of the body
@@ -86,10 +73,9 @@ public struct SignatureRule: ValidationRule {
             let sigBytes  = vkw.signature
             do {
                 let verifyKey = try VerifyKey(key: vkeyBytes)
-                // VerifyKey.verify expects the combined format: signature ‖ message.
-                // We concatenate the 64-byte Ed25519 signature with the 32-byte tx body hash.
-                let combined = sigBytes + txBodyHash
-                _ = try verifyKey.verify(smessage: combined)
+                // The detached form refuses a signature that is not 64 bytes. Joined
+                // to the hash, a longer one would sign another message.
+                _ = try verifyKey.verify(smessage: txBodyHash, signature: sigBytes)
             } catch {
                 issues.append(ValidationError(
                     kind: .invalidSignature,
@@ -108,8 +94,7 @@ public struct SignatureRule: ValidationRule {
         for (i, bw) in bootstrapWitnesses.enumerated() {
             do {
                 let verifyKey = try VerifyKey(key: bw.publicKey)
-                let combined = bw.signature + txBodyHash
-                _ = try verifyKey.verify(smessage: combined)
+                _ = try verifyKey.verify(smessage: txBodyHash, signature: bw.signature)
             } catch {
                 issues.append(ValidationError(
                     kind: .invalidSignature,
@@ -128,27 +113,34 @@ public struct SignatureRule: ValidationRule {
         // Build the full set of key hashes for extraneous check (MARK 5),
         // while reporting specific missing ones for each section.
         var allRequiredKeyHashes: Set<String> = []
-        var byronInputIndices: [Int] = []
 
         // 3a. Required signers from tx body
         let explicitRequiredSigners: Set<String> = Set(body.requiredSigners?.asList.map { $0.payload.toHex } ?? [])
         allRequiredKeyHashes.formUnion(explicitRequiredSigners)
 
-        // Build resolved UTxO map for input/collateral lookups.
-        let resolvedMap: [String: TransactionOutput] = Dictionary(
-            uniqueKeysWithValues: context.resolvedInputs.map { utxo in
-                ("\(utxo.input.transactionId)#\(utxo.input.index)", utxo.output)
-            }
-        )
+        // The address roots the bootstrap witnesses can sign for.
+        let bootstrapRoots = Set(try bootstrapWitnesses.map(bootstrapAddressRoot))
+        var spendsByron = false
+
+        /// Reports a Byron input that no bootstrap witness signs for.
+        func checkByron(_ address: Address, input: TransactionInput, fieldPath: String) {
+            spendsByron = true
+            guard let root = address.byronAddress?.root, !bootstrapRoots.contains(root) else { return }
+            issues.append(ValidationError(
+                kind: .missingBootstrapWitness,
+                fieldPath: fieldPath,
+                message: "Input \(input.transactionId)#\(input.index) is at a Byron address, and no "
+                    + "bootstrap witness is of the key that address commits to (root \(root.toHex)).",
+                hint: "Sign the transaction with the Byron key of this address and include its bootstrap witness."
+            ))
+        }
 
         // 3b. Spending inputs — key-payment-locked (Shelley) and Byron-addressed
         for (i, input) in body.inputs.asArray.enumerated() {
-            let key = "\(input.transactionId)#\(input.index)"
-            guard let output = resolvedMap[key] else { continue }
+            guard let output = context.output(of: input) else { continue }
 
             if output.address.addressType == .byron {
-                // Byron-addressed inputs require a BootstrapWitness.
-                byronInputIndices.append(i)
+                checkByron(output.address, input: input, fieldPath: "transaction_body.inputs[\(i)]")
             } else if let paymentPart = output.address.paymentPart,
                       case .verificationKeyHash(let vkh) = paymentPart {
                 let hashHex = vkh.payload.toHex
@@ -169,9 +161,10 @@ public struct SignatureRule: ValidationRule {
         // 3c. Collateral inputs — every key-locked collateral must also be witnessed.
         if let collateralInputs = body.collateral {
             for (i, input) in collateralInputs.asList.enumerated() {
-                let key = "\(input.transactionId)#\(input.index)"
-                guard let output = resolvedMap[key] else { continue }
-                if let paymentPart = output.address.paymentPart,
+                guard let output = context.output(of: input) else { continue }
+                if output.address.addressType == .byron {
+                    checkByron(output.address, input: input, fieldPath: "transaction_body.collateral[\(i)]")
+                } else if let paymentPart = output.address.paymentPart,
                    case .verificationKeyHash(let vkh) = paymentPart {
                     let hashHex = vkh.payload.toHex
                     allRequiredKeyHashes.insert(hashHex)
@@ -244,8 +237,16 @@ public struct SignatureRule: ValidationRule {
         // 3f. Withdrawal key hashes (reward accounts with key-based credentials)
         if let withdrawals = body.withdrawals {
             for (rewardAccount, _) in withdrawals.data {
-                guard rewardAccount.count == 29 else { continue }
-                let header = rewardAccount[0]
+                guard Utils.isRewardAccount(rewardAccount) else {
+                    issues.append(ValidationError(
+                        kind: .malformedRewardAccount,
+                        fieldPath: "transaction_body.withdrawals",
+                        message: "\(rewardAccount.toHex) is not a reward account.",
+                        hint: "A reward account is a header byte (e0, e1, f0 or f1) and a 28-byte credential hash."
+                    ))
+                    continue
+                }
+                let header = rewardAccount[rewardAccount.startIndex]
                 let credentialType = (header & 0x10) >> 4  // bit 4: 0 = key, 1 = script
                 if credentialType == 0 {
                     let hashHex = rewardAccount.dropFirst().toHex
@@ -266,28 +267,12 @@ public struct SignatureRule: ValidationRule {
 
 
         // -----------------------------------------------------------------------
-        // MARK: 4b. Missing bootstrap witness for Byron inputs
-        // -----------------------------------------------------------------------
-        if !byronInputIndices.isEmpty && bootstrapWitnesses.isEmpty {
-            issues.append(ValidationError(
-                kind: .missingBootstrapWitness,
-                fieldPath: "transaction_witness_set.bootstrapWitness",
-                message: "Transaction spends \(byronInputIndices.count) Byron-addressed "
-                    + "input(s) (at indices \(byronInputIndices)) but no bootstrap witnesses "
-                    + "are present in the witness set.",
-                hint: "Sign the transaction with the Byron key(s) corresponding to the "
-                    + "spending inputs and include the bootstrap witnesses."
-            ))
-        }
-
-        // -----------------------------------------------------------------------
         // MARK: 5. Extraneous vkey witnesses (warning)
         // -----------------------------------------------------------------------
-        // Collect script-pubkey hashes required by native scripts in the witness set.
-        var nativeScriptKeyHashes: Set<String> = []
-        for ns in witnesses.nativeScripts?.asList ?? [] {
-            collectScriptPubkeyHashes(ns, into: &nativeScriptKeyHashes)
-        }
+        // Any key a native script names may sign, whether the script is in the
+        // witness set or a reference script.
+        let nativeScriptKeyHashes = try TransactionScripts(transaction, context: context).nativeScripts
+            .reduce(into: Set<String>()) { $0.formUnion($1.keyHashes) }
 
         let allRequiredHashes = allRequiredKeyHashes.union(nativeScriptKeyHashes)
 
@@ -307,11 +292,11 @@ public struct SignatureRule: ValidationRule {
         // -----------------------------------------------------------------------
         // MARK: 5b. Extraneous bootstrap witnesses (warning)
         // -----------------------------------------------------------------------
-        if !bootstrapWitnesses.isEmpty && byronInputIndices.isEmpty {
+        if !bootstrapWitnesses.isEmpty && !spendsByron {
             issues.append(ValidationError(
                 kind: .extraneousSignature,
                 fieldPath: "transaction_witness_set.bootstrapWitness",
-                message: "Bootstrap witnesses are present but no spending inputs use Byron addresses.",
+                message: "Bootstrap witnesses are present but no resolved spending or collateral input is at a Byron address.",
                 hint: "Remove unreferenced bootstrap witnesses to reduce transaction size.",
                 isWarning: true
             ))
@@ -387,23 +372,27 @@ func collectCertificateKeyHashes(_ cert: Certificate, into set: inout Set<String
         if let h = keyHashHex(from: c.committeeColdCredential) { set.insert(h) }
     case .resignCommitteeCold(let c):
         if let h = keyHashHex(from: c.committeeColdCredential) { set.insert(h) }
-    default:
+    // Genesis delegation — the genesis key the certificate names
+    case .genesisKeyDelegation(let c):
+        set.insert(c.genesisHash.payload.toHex)
+    // The ledger asks no witness for cert 0. Moving instantaneous rewards names
+    // no key of its own: it needs a quorum of genesis delegates, which is not
+    // checked here.
+    case .stakeRegistration, .moveInstantaneousRewards:
         break
     }
 }
 
-/// Recursively collect all `scriptPubkey` key hashes from a native script tree.
-private func collectScriptPubkeyHashes(_ script: NativeScript, into set: inout Set<String>) {
-    switch script {
-    case .scriptPubkey(let sp):
-        set.insert(sp.keyHash.payload.toHex)
-    case .scriptAll(let sa):
-        for sub in sa.scripts { collectScriptPubkeyHashes(sub, into: &set) }
-    case .scriptAny(let sa):
-        for sub in sa.scripts { collectScriptPubkeyHashes(sub, into: &set) }
-    case .scriptNofK(let snk):
-        for sub in snk.scripts { collectScriptPubkeyHashes(sub, into: &set) }
-    case .invalidBefore, .invalidHereAfter:
-        break
-    }
+/// The root of the Byron address a bootstrap witness can sign for: the hash of
+/// what that address commits to, which is a key, its chain code and the
+/// address's attributes.
+func bootstrapAddressRoot(_ witness: BootstrapWitness) throws -> Data {
+    let committed = Data([0x83, 0x00, 0x82, 0x00, 0x58, 0x40])
+        + witness.publicKey + witness.chainCode + witness.attributes
+    return try Hash().blake2b(
+        data: Data(committed.byteArray.sha3(.sha256)), digestSize: 28, encoder: RawEncoder.self)
+}
+
+private extension Data {
+    var byteArray: [UInt8] { [UInt8](self) }
 }

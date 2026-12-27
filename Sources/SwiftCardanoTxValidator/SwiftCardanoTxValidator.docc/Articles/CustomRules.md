@@ -6,7 +6,7 @@ Extend the Phase-1 rule set with your own application-specific checks.
 
 Every built-in Phase-1 rule conforms to ``ValidationRule``. You can implement the same protocol to add checks that the standard ledger rules don't cover — for example, policy-specific token minting constraints, address allow-listing, or metadata requirements.
 
-Custom rules are passed to ``TxValidator`` at initialisation and run alongside the built-in rules in every ``TxValidator/validatePhase1(cborHex:protocolParams:context:)`` and ``TxValidator/validate(cborHex:protocolParams:context:chainContext:)`` call.
+Custom rules are passed to ``TxValidator`` at initialisation and run after the built-in rules in every ``TxValidator/validatePhase1(cborHex:protocolParams:context:)`` and ``TxValidator/validate(cborHex:protocolParams:context:chainContext:)`` call.
 
 ## Implementing `ValidationRule`
 
@@ -26,7 +26,7 @@ public protocol ValidationRule: Sendable {
 
 - **`name`** — identifies the rule in error reports and log output. Use a short, unique string.
 - **`validate(...)`** — return an empty array for a passing rule, or one or more ``ValidationError`` values for failures. Throw only for unexpected internal errors, not for validation failures.
-- **`Sendable`** — required because rules may be evaluated across task boundaries. Use value types (`struct`) or ensure your reference type is safe for concurrent access.
+- **`Sendable`** — required because a validator, with its rules, may be shared between tasks. The rules themselves run one after another. Use value types (`struct`) or ensure your reference type is safe for concurrent access.
 
 ### Example — require a specific metadata label
 
@@ -151,7 +151,7 @@ let report = try await validator.validatePhase1(
 
 ## Using `ValidationContext` in Custom Rules
 
-``ValidationContext`` exposes the resolved UTxOs, the current slot, and the expected network. Use its optional fields defensively — skip checks when data is unavailable, just as the built-in rules do:
+``ValidationContext`` exposes the resolved UTxOs, the current slot, and the expected network. Data may be missing. When a check cannot be made, say so with a warning rather than pass the transaction. A warning of kind ``ValidationError/Kind/unknown`` counts as an unfinished check, so ``TxValidatorReport/isComplete`` is then `false`:
 
 ```swift
 func validate(
@@ -159,8 +159,12 @@ func validate(
     context: ValidationContext,
     protocolParams: ProtocolParameters
 ) throws -> [ValidationError] {
-    // Only check if we have resolved inputs
-    guard !context.resolvedInputs.isEmpty else { return [] }
+    // Without the inputs this rule can say nothing.
+    guard !context.resolvedInputs.isEmpty else {
+        return [ValidationError(
+            kind: .unknown, fieldPath: "transaction_body.inputs",
+            message: "MyRule was not checked: the inputs were not resolved.", isWarning: true)]
+    }
 
     // ... inspect context.resolvedInputs ...
 }

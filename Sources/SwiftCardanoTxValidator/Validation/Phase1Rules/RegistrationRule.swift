@@ -1,11 +1,16 @@
 import Foundation
 import SwiftCardanoCore
 
-/// Validates certificate registration / deregistration consistency against chain state.
+/// Validates certificates against the state they are applied to.
 ///
-/// Requires `accountContexts`, `poolContexts`, `drepContexts`, and committee member
-/// arrays on `ValidationContext` to perform most checks. Gracefully skips chain-state
-/// checks when these are empty.
+/// The ledger applies certificates one after another, so each is judged by the
+/// chain state in the context as the certificates before it leave it. Rewards
+/// that the transaction withdraws are gone before the first.
+///
+/// What needs only the transaction and the parameters — a pool's cost, the length
+/// of its metadata hash, the epoch it retires in — is checked always. The rest needs
+/// `accountContexts`, `poolContexts`, `drepContexts` and the committee members on
+/// `ValidationContext`, and is skipped when it holds none of them.
 public struct RegistrationRule: ValidationRule {
     public let name = "registration"
 
@@ -16,690 +21,322 @@ public struct RegistrationRule: ValidationRule {
         context: ValidationContext,
         protocolParams: ProtocolParameters
     ) throws -> [ValidationError] {
-
-        guard let certs = transaction.transactionBody.certificates else {
-            return []
-        }
-
-        let hasChainState = !context.accountContexts.isEmpty
-            || !context.poolContexts.isEmpty
-            || !context.drepContexts.isEmpty
-            || !context.currentCommitteeMembers.isEmpty
-            || !context.potentialCommitteeMembers.isEmpty
-
-        guard hasChainState else {
-            // Without any chain state we cannot validate registrations.
-            return []
-        }
+        let body = transaction.transactionBody
+        guard let certificates = body.certificates?.asList else { return [] }
 
         let era = context.era ?? .conway
-
-        // Build initial registration state from context
-        var state = RegistrationState()
-        state.loadInitialState(from: context)
-        state.preloadTxRegistrations(from: certs.asList)
-
+        var state = CertificateState(
+            context: context, protocolParams: protocolParams, withdrawals: body.withdrawals)
         var issues: [ValidationError] = []
-
-        for (i, cert) in certs.asList.enumerated() {
-            let certIndex = UInt32(i)
-            let fieldPath = "transaction_body.certificates[\(i)]"
-
-            validateCertificate(
-                cert,
-                certIndex: certIndex,
-                fieldPath: fieldPath,
-                state: &state,
-                context: context,
-                era: era,
-                protocolParams: protocolParams,
-                issues: &issues
-            )
-
-            // Update state after validation (order matters for duplicate detection)
-            state.updateState(cert: cert, certIndex: certIndex)
+        for (i, certificate) in certificates.enumerated() {
+            var check = CertificateCheck(
+                state: state, context: context, protocolParams: protocolParams, era: era,
+                fieldPath: "transaction_body.certificates[\(i)]")
+            check.run(certificate)
+            issues += check.issues
+            state.apply(certificate)
         }
-
         return issues
     }
 }
 
-// MARK: - Registration State
+// MARK: - One certificate
 
-/// Tracks in-transaction registration changes for duplicate/conflict detection.
-private struct RegistrationState {
-    /// Entities registered at the start of tx processing (from chain state).
-    var initialAccounts: Set<String> = []
-    var initialPools: Set<String> = []
-    var initialDReps: Set<String> = []
+private struct CertificateCheck {
+    let state: CertificateState
+    let context: ValidationContext
+    let protocolParams: ProtocolParameters
+    let era: Era
+    let fieldPath: String
+    var issues: [ValidationError] = []
 
-    /// Maps entity ID → first cert index that registered it in this tx.
-    var accountRegistrationsInTx: [String: UInt32] = [:]
-    var poolRegistrationsInTx: [String: UInt32] = [:]
-    var drepRegistrationsInTx: [String: UInt32] = [:]
-
-    /// Entities deregistered in this tx.
-    var accountDeregistrationsInTx: Set<String> = []
-    var drepDeregistrationsInTx: Set<String> = []
-
-    /// Pool retirements in this tx: poolId → retirement epoch.
-    var poolRetirementsInTx: [String: UInt64] = [:]
-
-    /// Committee cold credentials that have resigned in this tx.
-    var committeeResignationsInTx: Set<String> = []
-
-    /// Committee hot credentials registered in this tx: cold credential → first cert index.
-    var committeeHotRegistrationsInTx: [String: UInt32] = [:]
-
-    /// Stake credentials that have a registration cert anywhere in this tx (lookahead).
-    /// Used to suppress false `stakeNotRegistered` errors when a delegation cert appears
-    /// before its corresponding registration cert in the certificate list.
-    var stakeRegistrationsPendingInTx: Set<String> = []
-
-    mutating func loadInitialState(from context: ValidationContext) {
-        for account in context.accountContexts where account.isRegistered {
-            initialAccounts.insert(RegistrationKey.normalize(account.rewardAddress))
-        }
-        for pool in context.poolContexts where pool.isRegistered {
-            initialPools.insert(RegistrationKey.normalize(pool.poolId))
-        }
-        for drep in context.drepContexts where drep.isRegistered {
-            initialDReps.insert(RegistrationKey.normalize(drep.drepId))
-        }
-    }
-
-    /// Pre-scan all certificates to collect stake credentials that will be registered
-    /// somewhere in this transaction, regardless of cert ordering.
-    mutating func preloadTxRegistrations(from certs: [Certificate]) {
-        for cert in certs {
-            switch cert {
-            case .stakeRegistration(let c):
-                stakeRegistrationsPendingInTx.insert(RegistrationKey.of(c.stakeCredential))
-            case .register(let c):
-                stakeRegistrationsPendingInTx.insert(RegistrationKey.of(c.stakeCredential))
-            case .stakeRegisterDelegate(let c):
-                stakeRegistrationsPendingInTx.insert(RegistrationKey.of(c.stakeCredential))
-            case .voteRegisterDelegate(let c):
-                stakeRegistrationsPendingInTx.insert(RegistrationKey.of(c.stakeCredential))
-            case .stakeVoteRegisterDelegate(let c):
-                stakeRegistrationsPendingInTx.insert(RegistrationKey.of(c.stakeCredential))
-            default:
-                break
-            }
-        }
-    }
-
-    func isAccountRegistered(_ id: String) -> Bool {
-        let wasInitial = initialAccounts.contains(id)
-        let registeredInTx = accountRegistrationsInTx[id] != nil
-        let deregisteredInTx = accountDeregistrationsInTx.contains(id)
-        return (wasInitial || registeredInTx) && !deregisteredInTx
-    }
-
-    func isPoolRegistered(_ id: String) -> Bool {
-        let wasInitial = initialPools.contains(id)
-        let registeredInTx = poolRegistrationsInTx[id] != nil
-        let retiringInTx = poolRetirementsInTx[id] != nil
-        return (wasInitial || registeredInTx) && !retiringInTx
-    }
-
-    func isDRepRegistered(_ id: String) -> Bool {
-        let wasInitial = initialDReps.contains(id)
-        let registeredInTx = drepRegistrationsInTx[id] != nil
-        let deregisteredInTx = drepDeregistrationsInTx.contains(id)
-        return (wasInitial || registeredInTx) && !deregisteredInTx
-    }
-
-    mutating func updateState(cert: Certificate, certIndex: UInt32) {
-        switch cert {
+    mutating func run(_ certificate: Certificate) {
+        switch certificate {
         case .stakeRegistration(let c):
-            let id = RegistrationKey.of(c.stakeCredential)
-            accountRegistrationsInTx[id] = accountRegistrationsInTx[id] ?? certIndex
-            accountDeregistrationsInTx.remove(id)
-
-        case .register(let c):
-            let id = RegistrationKey.of(c.stakeCredential)
-            accountRegistrationsInTx[id] = accountRegistrationsInTx[id] ?? certIndex
-            accountDeregistrationsInTx.remove(id)
-
-        case .stakeRegisterDelegate(let c):
-            let id = RegistrationKey.of(c.stakeCredential)
-            accountRegistrationsInTx[id] = accountRegistrationsInTx[id] ?? certIndex
-            accountDeregistrationsInTx.remove(id)
-
-        case .voteRegisterDelegate(let c):
-            let id = RegistrationKey.of(c.stakeCredential)
-            accountRegistrationsInTx[id] = accountRegistrationsInTx[id] ?? certIndex
-            accountDeregistrationsInTx.remove(id)
-
-        case .stakeVoteRegisterDelegate(let c):
-            let id = RegistrationKey.of(c.stakeCredential)
-            accountRegistrationsInTx[id] = accountRegistrationsInTx[id] ?? certIndex
-            accountDeregistrationsInTx.remove(id)
-
+            registerAccount(c.stakeCredential)
         case .stakeDeregistration(let c):
-            let id = RegistrationKey.of(c.stakeCredential)
-            accountDeregistrationsInTx.insert(id)
-            accountRegistrationsInTx.removeValue(forKey: id)
-
-        case .unregister(let c):
-            let id = RegistrationKey.of(c.stakeCredential)
-            accountDeregistrationsInTx.insert(id)
-            accountRegistrationsInTx.removeValue(forKey: id)
-
-        case .poolRegistration(let c):
-            let id = RegistrationKey.of(c.poolParams.poolOperator)
-            poolRegistrationsInTx[id] = poolRegistrationsInTx[id] ?? certIndex
-            poolRetirementsInTx.removeValue(forKey: id)
-
-        case .poolRetirement(let c):
-            let id = RegistrationKey.of(c.poolKeyHash)
-            poolRetirementsInTx[id] = UInt64(c.epoch)
-
-        case .registerDRep(let c):
-            let id = RegistrationKey.of(c.drepCredential)
-            drepRegistrationsInTx[id] = drepRegistrationsInTx[id] ?? certIndex
-            drepDeregistrationsInTx.remove(id)
-
-        case .unRegisterDRep(let c):
-            let id = RegistrationKey.of(c.drepCredential)
-            drepDeregistrationsInTx.insert(id)
-            drepRegistrationsInTx.removeValue(forKey: id)
-
-        case .resignCommitteeCold(let c):
-            let id = "\(c.committeeColdCredential)"
-            committeeResignationsInTx.insert(id)
-
-        case .authCommitteeHot(let c):
-            let coldId = "\(c.committeeColdCredential)"
-            committeeHotRegistrationsInTx[coldId] = committeeHotRegistrationsInTx[coldId] ?? certIndex
-
-        default:
-            break
-        }
-    }
-}
-
-// MARK: - Per-certificate validation
-
-private extension RegistrationRule {
-
-    func validateCertificate(
-        _ cert: Certificate,
-        certIndex: UInt32,
-        fieldPath: String,
-        state: inout RegistrationState,
-        context: ValidationContext,
-        era: Era,
-        protocolParams: ProtocolParameters,
-        issues: inout [ValidationError]
-    ) {
-        switch cert {
-        // ── Stake registration certs ─────────────────────────────────
-        case .stakeRegistration(let c):
-            validateStakeRegistration(
-                id: RegistrationKey.of(c.stakeCredential), certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-
-        case .register(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            validateStakeRegistration(
-                id: RegistrationKey.of(c.stakeCredential), certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-
-        case .stakeRegisterDelegate(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            let accountId = RegistrationKey.of(c.stakeCredential)
-            let poolId = RegistrationKey.of(c.poolKeyHash)
-            validateStakeRegistration(
-                id: accountId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-            validatePoolExists(
-                poolId: poolId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-
-        case .voteRegisterDelegate(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            let accountId = RegistrationKey.of(c.stakeCredential)
-            let drepId = RegistrationKey.of(c.drep)
-            validateStakeRegistration(
-                id: accountId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-            validateDRepExists(
-                drepId: drepId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-
-        case .stakeVoteRegisterDelegate(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            let accountId = RegistrationKey.of(c.stakeCredential)
-            let poolId = RegistrationKey.of(c.poolKeyHash)
-            let drepId = RegistrationKey.of(c.drep)
-            validateStakeRegistration(
-                id: accountId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-            validatePoolExists(
-                poolId: poolId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-            validateDRepExists(
-                drepId: drepId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-
-        // ── Stake deregistration ─────────────────────────────────────
-        case .stakeDeregistration(let c):
-            validateStakeDeregistration(
-                id: RegistrationKey.of(c.stakeCredential), certIndex: certIndex, fieldPath: fieldPath,
-                state: state, context: context, issues: &issues
-            )
-
-        case .unregister(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            validateStakeDeregistration(
-                id: RegistrationKey.of(c.stakeCredential), certIndex: certIndex, fieldPath: fieldPath,
-                state: state, context: context, issues: &issues
-            )
-
-        // ── Stake delegation (no registration) ──────────────────────
+            deregisterAccount(c.stakeCredential)
         case .stakeDelegation(let c):
-            let accountId = RegistrationKey.of(c.stakeCredential)
-            let poolId = RegistrationKey.of(c.poolKeyHash)
-            validateStakeExists(
-                id: accountId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-            validatePoolExists(
-                poolId: poolId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-
-        case .voteDelegate(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            let accountId = RegistrationKey.of(c.stakeCredential)
-            let drepId = RegistrationKey.of(c.drep)
-            validateStakeExists(
-                id: accountId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-            validateDRepExists(
-                drepId: drepId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-
-        case .stakeVoteDelegate(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            let accountId = RegistrationKey.of(c.stakeCredential)
-            let poolId = RegistrationKey.of(c.poolKeyHash)
-            let drepId = RegistrationKey.of(c.drep)
-            validateStakeExists(
-                id: accountId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-            validatePoolExists(
-                poolId: poolId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-            validateDRepExists(
-                drepId: drepId, certIndex: certIndex, fieldPath: fieldPath,
-                state: state, issues: &issues
-            )
-
-        // ── Pool registration ────────────────────────────────────────
+            requireAccount(c.stakeCredential)
+            requirePool(c.poolKeyHash)
         case .poolRegistration(let c):
-            let poolId = RegistrationKey.of(c.poolParams.poolOperator)
-            let entity = poolId
-
-            // Duplicate registration in tx
-            if let firstIndex = state.poolRegistrationsInTx[entity],
-               firstIndex < certIndex {
-                issues.append(ValidationError(
-                    kind: .duplicateRegistrationInTx,
-                    fieldPath: fieldPath,
-                    message: "Pool \(poolId) registered more than once in this transaction.",
-                    isWarning: true
-                ))
-            }
-
-            // Pool cost too low (minPoolCost introduced in Alonzo)
-            if era >= .alonzo && c.poolParams.cost < protocolParams.minPoolCost {
-                issues.append(ValidationError(
-                    kind: .stakePoolCostTooLow,
-                    fieldPath: fieldPath,
-                    message: "Pool cost \(c.poolParams.cost) is below minimum \(protocolParams.minPoolCost).",
-                    hint: "Set pool cost to at least \(protocolParams.minPoolCost) lovelace."
-                ))
-            }
-
-            // Already registered (warning — re-registration = update)
-            if state.initialPools.contains(entity)
-                && state.poolRetirementsInTx[entity] == nil {
-                issues.append(ValidationError(
-                    kind: .poolAlreadyRegistered,
-                    fieldPath: fieldPath,
-                    message: "Pool \(poolId) is already registered (this is a re-registration/update).",
-                    isWarning: true
-                ))
-            }
-
-        // ── Pool retirement ──────────────────────────────────────────
+            registerPool(c.poolParams)
         case .poolRetirement(let c):
-            let poolId = RegistrationKey.of(c.poolKeyHash)
-
-            // Pool must be registered
-            if !state.isPoolRegistered(poolId) {
-                issues.append(ValidationError(
-                    kind: .stakePoolNotRegistered,
-                    fieldPath: fieldPath,
-                    message: "Cannot retire pool \(poolId): pool is not registered."
-                ))
-            }
-
-            // Retirement epoch bounds
-            if let currentEpoch = context.currentEpoch {
-                let minEpoch = currentEpoch + 1
-                let maxEpoch = currentEpoch + UInt64(protocolParams.poolRetireMaxEpoch)
-                let retirementEpoch = UInt64(c.epoch)
-                if retirementEpoch < minEpoch || retirementEpoch > maxEpoch {
-                    issues.append(ValidationError(
-                        kind: .wrongRetirementEpoch,
-                        fieldPath: fieldPath,
-                        message: "Pool retirement epoch \(retirementEpoch) is outside "
-                            + "valid range [\(minEpoch)..\(maxEpoch)] "
-                            + "(current epoch: \(currentEpoch)).",
-                        hint: "Set the retirement epoch between \(minEpoch) and \(maxEpoch)."
-                    ))
-                }
-            }
-
-        // ── DRep registration ────────────────────────────────────────
-        case .registerDRep(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            let drepId = RegistrationKey.of(c.drepCredential)
-
-            // Duplicate in tx
-            if let firstIndex = state.drepRegistrationsInTx[drepId],
-               firstIndex < certIndex {
-                issues.append(ValidationError(
-                    kind: .duplicateRegistrationInTx,
-                    fieldPath: fieldPath,
-                    message: "DRep \(drepId) registered more than once in this transaction.",
-                    isWarning: true
-                ))
-            }
-
-            // Already registered (warning)
-            if state.initialDReps.contains(drepId)
-                && !state.drepDeregistrationsInTx.contains(drepId) {
-                issues.append(ValidationError(
-                    kind: .drepAlreadyRegistered,
-                    fieldPath: fieldPath,
-                    message: "DRep \(drepId) is already registered.",
-                    isWarning: true
-                ))
-            }
-
-        // ── DRep deregistration ──────────────────────────────────────
-        case .unRegisterDRep(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            let drepId = RegistrationKey.of(c.drepCredential)
-            if !state.isDRepRegistered(drepId) {
-                issues.append(ValidationError(
-                    kind: .drepNotRegistered,
-                    fieldPath: fieldPath,
-                    message: "DRep \(drepId) is not registered.",
-                    isWarning: true
-                ))
-            }
-
-        // ── DRep update ──────────────────────────────────────────────
-        case .updateDRep(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            let drepId = RegistrationKey.of(c.drepCredential)
-            if !state.isDRepRegistered(drepId) {
-                issues.append(ValidationError(
-                    kind: .drepNotRegistered,
-                    fieldPath: fieldPath,
-                    message: "DRep \(drepId) is not registered (cannot update).",
-                    isWarning: true
-                ))
-            }
-
-        // ── Committee hot auth ───────────────────────────────────────
-        case .authCommitteeHot(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            let coldId = "\(c.committeeColdCredential)"
-            let hotId = "\(c.committeeHotCredential)"
-
-            // Already authorized in this tx
-            if let firstIndex = state.committeeHotRegistrationsInTx[coldId],
-               firstIndex < certIndex {
-                issues.append(ValidationError(
-                    kind: .duplicateCommitteeHotRegistrationInTx,
-                    fieldPath: fieldPath,
-                    message: "Committee hot credential \(hotId) authorized more than once in this transaction.",
-                    isWarning: true
-                ))
-            }
-
-            // Already authorized on-chain (existing hot key)
-            if let current = context.findCurrentCommitteeMember(coldCredential: coldId),
-               current.committeeHotCredential != nil,
-               !current.isResigned {
-                issues.append(ValidationError(
-                    kind: .committeeAlreadyAuthorized,
-                    fieldPath: fieldPath,
-                    message: "Committee member \(coldId) already has an authorized hot credential on-chain.",
-                    isWarning: true
-                ))
-            } else if let potential = context.findPotentialCommitteeMember(coldCredential: coldId),
-                      potential.committeeHotCredential != nil,
-                      !potential.isResigned {
-                issues.append(ValidationError(
-                    kind: .committeeAlreadyAuthorized,
-                    fieldPath: fieldPath,
-                    message: "Committee member \(coldId) already has an authorized hot credential.",
-                    isWarning: true
-                ))
-            }
-
-            // Resigned in this tx
-            if state.committeeResignationsInTx.contains(coldId) {
-                issues.append(ValidationError(
-                    kind: .committeeHasPreviouslyResigned,
-                    fieldPath: fieldPath,
-                    message: "Committee member \(coldId) has resigned in this transaction."
-                ))
-            }
-
-            // Previously resigned on-chain
-            checkCommitteeResigned(
-                coldId: coldId, fieldPath: fieldPath, context: context, issues: &issues
-            )
-
-            // Unknown committee member
-            checkCommitteeKnown(
-                coldId: coldId, fieldPath: fieldPath, context: context, issues: &issues
-            )
-
-        // ── Committee cold resign ────────────────────────────────────
-        case .resignCommitteeCold(let c):
-            // Conway+ only
-            guard era >= .conway else { break }
-            let coldId = "\(c.committeeColdCredential)"
-
-            // Previously resigned on-chain
-            checkCommitteeResigned(
-                coldId: coldId, fieldPath: fieldPath, context: context, issues: &issues
-            )
-
-            // Duplicate resignation in this tx
-            if state.committeeResignationsInTx.contains(coldId) {
-                issues.append(ValidationError(
-                    kind: .duplicateCommitteeColdResignationInTx,
-                    fieldPath: fieldPath,
-                    message: "Committee cold credential \(coldId) resigned more than once in this transaction.",
-                    isWarning: true
-                ))
-            }
-
-            // Unknown committee member
-            checkCommitteeKnown(
-                coldId: coldId, fieldPath: fieldPath, context: context, issues: &issues
-            )
-
+            retirePool(c.poolKeyHash, at: UInt64(c.epoch))
+        case .genesisKeyDelegation, .moveInstantaneousRewards:
+            break
         default:
+            // The rest came with Conway.
+            if era >= .conway { runConway(certificate) }
+        }
+    }
+
+    private mutating func runConway(_ certificate: Certificate) {
+        switch certificate {
+        case .register(let c):
+            registerAccount(c.stakeCredential)
+        case .unregister(let c):
+            deregisterAccount(c.stakeCredential)
+        case .voteDelegate(let c):
+            requireAccount(c.stakeCredential)
+            requireDelegatee(c.drep)
+        case .stakeVoteDelegate(let c):
+            requireAccount(c.stakeCredential)
+            requirePool(c.poolKeyHash)
+            requireDelegatee(c.drep)
+        case .stakeRegisterDelegate(let c):
+            registerAccount(c.stakeCredential)
+            requirePool(c.poolKeyHash)
+        case .voteRegisterDelegate(let c):
+            registerAccount(c.stakeCredential)
+            requireDelegatee(c.drep)
+        case .stakeVoteRegisterDelegate(let c):
+            registerAccount(c.stakeCredential)
+            requirePool(c.poolKeyHash)
+            requireDelegatee(c.drep)
+        case .registerDRep(let c):
+            registerDRep(c.drepCredential)
+        case .unRegisterDRep(let c):
+            requireDRep(RegistrationKey.of(c.drepCredential), to: "be deregistered")
+        case .updateDRep(let c):
+            requireDRep(RegistrationKey.of(c.drepCredential), to: "be updated")
+        case .authCommitteeHot(let c):
+            authorizeHot(c.committeeHotCredential, cold: c.committeeColdCredential)
+        case .resignCommitteeCold(let c):
+            resign(c.committeeColdCredential)
+        case .stakeRegistration, .stakeDeregistration, .stakeDelegation, .poolRegistration, .poolRetirement,
+            .genesisKeyDelegation, .moveInstantaneousRewards:
             break
         }
     }
 
-    // MARK: - Helpers
-
-    func validateStakeRegistration(
-        id: String, certIndex: UInt32, fieldPath: String,
-        state: RegistrationState, issues: inout [ValidationError]
+    private mutating func report(
+        _ kind: ValidationError.Kind, _ message: String, hint: String? = nil, isWarning: Bool = false
     ) {
-        // Duplicate in tx
-        if let firstIndex = state.accountRegistrationsInTx[id],
-           firstIndex < certIndex {
-            issues.append(ValidationError(
-                kind: .duplicateRegistrationInTx,
-                fieldPath: fieldPath,
-                message: "Stake key \(id) registered more than once in this transaction.",
-                isWarning: true
-            ))
-        }
+        issues.append(ValidationError(
+            kind: kind, fieldPath: fieldPath, message: message, hint: hint, isWarning: isWarning))
+    }
 
-        // Already registered on-chain (and not deregistered in this tx)
-        if state.initialAccounts.contains(id)
-            && !state.accountDeregistrationsInTx.contains(id) {
-            issues.append(ValidationError(
-                kind: .stakeAlreadyRegistered,
-                fieldPath: fieldPath,
-                message: "Stake key \(id) is already registered."
-            ))
+    /// Says that a registration is not known, unless it is known why: a failed
+    /// lookup has its own report, and a context with no registrations at all
+    /// asks for none of these checks.
+    private mutating func reportUnknown(_ what: String, _ subject: ValidationContext.Subject, _ key: String) {
+        guard context.hasRegistrations, !context.isUnavailable(subject, key) else { return }
+        report(
+            .cannotCheckCertificate,
+            "Whether \(what) is registered was not checked: the context does not say.",
+            hint: "Supply its chain state in the validation context.", isWarning: true)
+    }
+
+    // MARK: Accounts
+
+    private mutating func registerAccount(_ credential: StakeCredential) {
+        let id = RegistrationKey.of(credential)
+        switch state.account(id) {
+        case .registered where state.registeredAccountHere(id):
+            report(.duplicateRegistrationInTx, "Stake credential \(id) registered more than once in this transaction.")
+        case .registered:
+            report(.stakeAlreadyRegistered, "Stake credential \(id) is already registered.")
+        case .unregistered, .absent:
+            break
+        case .unknown:
+            reportUnknown("stake credential \(id)", .account, id)
         }
     }
 
-    func validateStakeDeregistration(
-        id: String, certIndex: UInt32, fieldPath: String,
-        state: RegistrationState, context: ValidationContext,
-        issues: inout [ValidationError]
-    ) {
-        if !state.isAccountRegistered(id) {
-            issues.append(ValidationError(
-                kind: .stakeNotRegistered,
-                fieldPath: fieldPath,
-                message: "Stake key \(id) is not registered."
-            ))
-        } else {
-            // Check non-zero balance
-            if let accountCtx = context.accountContexts.first(where: { RegistrationKey.normalize($0.rewardAddress) == id }),
-               let balance = accountCtx.balance, balance > 0 {
-                issues.append(ValidationError(
-                    kind: .stakeNonZeroAccountBalance,
-                    fieldPath: fieldPath,
-                    message: "Cannot deregister stake key \(id): "
-                        + "reward account has \(balance) lovelace remaining.",
-                    hint: "Withdraw all rewards before deregistering."
-                ))
+    private mutating func deregisterAccount(_ credential: StakeCredential) {
+        let id = RegistrationKey.of(credential)
+        requireAccount(credential)
+        if state.account(id) == .registered, let balance = state.balance(id), balance > 0 {
+            report(
+                .stakeNonZeroAccountBalance,
+                "Cannot deregister stake credential \(id): reward account has \(balance) lovelace remaining.",
+                hint: "Withdraw all rewards in this transaction or before it.")
+        }
+    }
+
+    private mutating func requireAccount(_ credential: StakeCredential) {
+        let id = RegistrationKey.of(credential)
+        switch state.account(id) {
+        case .registered: break
+        case .unregistered, .absent:
+            report(
+                .stakeNotRegistered, "Stake credential \(id) is not registered.",
+                hint: "It has to be registered on-chain, or by a certificate before this one.")
+        case .unknown:
+            reportUnknown("stake credential \(id)", .account, id)
+        }
+    }
+
+    // MARK: Pools
+
+    private mutating func requirePool(_ pool: PoolKeyHash) {
+        let id = RegistrationKey.of(pool)
+        switch state.pool(id) {
+        case .registered: break
+        case .unregistered, .absent:
+            report(.stakePoolNotRegistered, "Pool \(pool.payload.toHex) is not registered.")
+        case .unknown:
+            reportUnknown("pool \(pool.payload.toHex)", .pool, id)
+        }
+    }
+
+    private mutating func registerPool(_ pool: PoolParams) {
+        let id = RegistrationKey.of(pool.poolOperator)
+        let name = pool.poolOperator.payload.toHex
+
+        // minPoolCost came with Alonzo
+        if era >= .alonzo && pool.cost < protocolParams.minPoolCost {
+            report(
+                .stakePoolCostTooLow, "Pool cost \(pool.cost) is below minimum \(protocolParams.minPoolCost).",
+                hint: "Set pool cost to at least \(protocolParams.minPoolCost) lovelace.")
+        }
+        if protocolParams.protocolVersion.major > 4,
+            let hash = pool.poolMetadata?.poolMetadataHash?.payload, hash.count > PoolMetadataHash.maxSize {
+            report(
+                .poolMetadataHashTooBig,
+                "The metadata hash of pool \(name) is \(hash.count) bytes, over the \(PoolMetadataHash.maxSize) allowed.",
+                hint: "Use the Blake2b-256 hash of the metadata file.")
+        }
+        if protocolParams.refusesSharedVRFKeys {
+            let vrf = pool.vrfKeyHash.payload.toHex
+            switch state.use(ofVRFKey: vrf, by: id) {
+            case .free, .own: break
+            case .taken:
+                report(
+                    .vrfKeyAlreadyRegistered, "VRF key \(vrf) of pool \(name) is already in use.",
+                    hint: "Generate a VRF key for this pool alone.")
+            case .unknown:
+                report(
+                    .cannotCheckCertificate,
+                    "Whether VRF key \(vrf) of pool \(name) is already in use was not checked: "
+                        + "the keys in use are not known.",
+                    hint: "Supply vrfKeysInUse in the validation context.", isWarning: true)
             }
         }
-    }
 
-    func validateStakeExists(
-        id: String, certIndex: UInt32, fieldPath: String,
-        state: RegistrationState, issues: inout [ValidationError]
-    ) {
-        // If the stake key is registered (on-chain or earlier in this tx), or will be
-        // registered by another cert in this same tx, the delegation is valid.
-        if !state.isAccountRegistered(id)
-            && !state.stakeRegistrationsPendingInTx.contains(id) {
-            issues.append(ValidationError(
-                kind: .stakeNotRegistered,
-                fieldPath: fieldPath,
-                message: "Stake key \(id) is not registered (delegation requires registration)."
-            ))
+        // The ledger takes a second registration as an update of the first.
+        if state.registeredPools.contains(id) {
+            report(
+                .duplicateRegistrationInTx, "Pool \(name) registered more than once in this transaction.",
+                isWarning: true)
+        }
+        if context.pools[id]?.isRegistered == true, !state.retiredPools.contains(id) {
+            report(
+                .poolAlreadyRegistered,
+                "Pool \(name) is already registered (this is a re-registration/update).", isWarning: true)
         }
     }
 
-    func validatePoolExists(
-        poolId: String, certIndex: UInt32, fieldPath: String,
-        state: RegistrationState, issues: inout [ValidationError]
-    ) {
-        if !state.isPoolRegistered(poolId) {
-            issues.append(ValidationError(
-                kind: .stakePoolNotRegistered,
-                fieldPath: fieldPath,
-                message: "Pool \(poolId) is not registered."
-            ))
+    private mutating func retirePool(_ pool: PoolKeyHash, at epoch: UInt64) {
+        requirePool(pool)
+        guard let current = context.currentEpoch else { return }
+        let (sum, overflow) = current.addingReportingOverflow(UInt64(protocolParams.poolRetireMaxEpoch))
+        let last = overflow ? UInt64.max : sum
+        if epoch <= current || epoch > last {
+            report(
+                .wrongRetirementEpoch,
+                "Pool retirement epoch \(epoch) is outside the valid range: after the current epoch "
+                    + "\(current) and at most \(last).",
+                hint: "Set a retirement epoch after \(current) and at most \(last).")
         }
     }
 
-    func validateDRepExists(
-        drepId: String, certIndex: UInt32, fieldPath: String,
-        state: RegistrationState, issues: inout [ValidationError]
-    ) {
-        if !drepId.isEmpty && !state.isDRepRegistered(drepId) {
-            issues.append(ValidationError(
-                kind: .drepNotRegistered,
-                fieldPath: fieldPath,
-                message: "DRep \(drepId) is not registered.",
-                isWarning: true
-            ))
+    // MARK: DReps
+
+    private mutating func registerDRep(_ credential: DRepCredential) {
+        let id = RegistrationKey.of(credential)
+        switch state.drep(id) {
+        case .registered where state.registeredDRepHere(id):
+            report(.duplicateRegistrationInTx, "DRep \(id) registered more than once in this transaction.")
+        case .registered:
+            report(.drepAlreadyRegistered, "DRep \(id) is already registered.")
+        case .unregistered, .absent:
+            break
+        case .unknown:
+            reportUnknown("DRep \(id)", .drep, id)
         }
     }
 
-    func checkCommitteeResigned(
-        coldId: String, fieldPath: String,
-        context: ValidationContext, issues: inout [ValidationError]
-    ) {
-        if let current = context.findCurrentCommitteeMember(coldCredential: coldId),
-           current.isResigned {
-            issues.append(ValidationError(
-                kind: .committeeHasPreviouslyResigned,
-                fieldPath: fieldPath,
-                message: "Committee member \(coldId) has previously resigned."
-            ))
-        } else if let potential = context.findPotentialCommitteeMember(coldCredential: coldId),
-                  potential.isResigned {
-            issues.append(ValidationError(
-                kind: .committeeHasPreviouslyResigned,
-                fieldPath: fieldPath,
-                message: "Committee member \(coldId) has previously resigned."
-            ))
+    private mutating func requireDRep(_ id: String, to purpose: String, isWarning: Bool = false) {
+        switch state.drep(id) {
+        case .registered: break
+        case .unregistered, .absent:
+            report(.drepNotRegistered, "DRep \(id) is not registered, so it cannot \(purpose).", isWarning: isWarning)
+        case .unknown:
+            reportUnknown("DRep \(id)", .drep, id)
         }
     }
 
-    func checkCommitteeKnown(
-        coldId: String, fieldPath: String,
-        context: ValidationContext, issues: inout [ValidationError]
-    ) {
-        let isCurrent = context.findCurrentCommitteeMember(coldCredential: coldId) != nil
-        let isPotential = context.findPotentialCommitteeMember(coldCredential: coldId) != nil
-        if !isCurrent && !isPotential {
-            issues.append(ValidationError(
-                kind: .committeeIsUnknown,
-                fieldPath: fieldPath,
-                message: "Unknown committee cold credential: \(coldId)."
-            ))
+    /// Votes can be delegated to anyone in the bootstrap phase.
+    private mutating func requireDelegatee(_ drep: DRep) {
+        guard let id = RegistrationKey.of(drep) else { return }
+        requireDRep(id, to: "be delegated to", isWarning: protocolParams.isBootstrapPhase)
+    }
+
+    // MARK: Committee
+
+    private mutating func authorizeHot(_ hot: CommitteeHotCredential, cold: CommitteeColdCredential) {
+        let id = RegistrationKey.of(cold)
+        if state.hasAuthorized(cold: id) {
+            report(
+                .duplicateCommitteeHotRegistrationInTx,
+                "Committee member \(cold) authorized a hot credential more than once in this transaction; "
+                    + "\(hot) replaces the one before.",
+                isWarning: true)
+        } else if let member = member(id), member.committeeHotCredential != nil, !member.isResigned {
+            report(
+                .committeeAlreadyAuthorized,
+                "Committee member \(cold) already has an authorized hot credential on-chain.", isWarning: true)
+        }
+        if state.hasResigned(cold: id) {
+            report(.committeeHasPreviouslyResigned, "Committee member \(cold) has resigned in this transaction.")
+        }
+        requireMember(cold)
+    }
+
+    private mutating func resign(_ cold: CommitteeColdCredential) {
+        if state.hasResigned(cold: RegistrationKey.of(cold)) {
+            report(
+                .duplicateCommitteeColdResignationInTx,
+                "Committee cold credential \(cold) resigned more than once in this transaction.")
+        }
+        requireMember(cold)
+    }
+
+    private func member(_ id: String) -> CommitteeInputContext? {
+        context.currentCommitteeByCold[id] ?? context.potentialCommitteeByCold[id]
+    }
+
+    private mutating func requireMember(_ cold: CommitteeColdCredential) {
+        let id = RegistrationKey.of(cold)
+        let member = member(id)
+        if member?.isResigned == true {
+            report(.committeeHasPreviouslyResigned, "Committee member \(cold) has previously resigned.")
+        } else if member != nil, member?.isResignationKnown == false {
+            report(
+                .cannotCheckCertificate,
+                "Whether committee member \(cold) has resigned was not checked: the chain backend does not tell.",
+                isWarning: true)
+        }
+        if context.isUnavailable(.committeeCold, id) {
+            // Its lookup failed, or did not tell whether it is a member.
+            if member != nil {
+                report(
+                    .cannotCheckCertificate,
+                    "Whether \(cold) is a member of the committee, or proposed as one, was not checked: "
+                        + "the chain backend does not tell.",
+                    isWarning: true)
+            }
+        } else if member == nil, context.hasRegistrations {
+            if context.currentCommitteeMembers.isEmpty && context.potentialCommitteeMembers.isEmpty {
+                report(
+                    .cannotCheckCertificate,
+                    "Whether \(cold) is a member of the committee was not checked: the context names no members.",
+                    hint: "Supply the committee members in the validation context.", isWarning: true)
+            } else {
+                report(.committeeIsUnknown, "Unknown committee cold credential: \(cold).")
+            }
         }
     }
 }

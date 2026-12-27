@@ -88,7 +88,8 @@ let report = try await validator.validatePhase1(
     context: context
 )
 
-print(report.isValid)            // true / false
+print(report.isValid)            // true if there are no hard errors
+print(report.isComplete)         // true if every check was made
 print(report.allErrors.count)    // number of hard errors
 print(report.allWarnings.count)  // number of warnings (e.g. fee too high)
 ```
@@ -133,14 +134,21 @@ for error in report.allErrors {
 }
 
 for warning in report.allWarnings {
-    // Warnings — transaction will be accepted but something looks unusual
+    // Warnings — something looks unusual, or a check was not made
+    // (warning.isUnfinishedCheck)
     print("WARNING [\(warning.kind.rawValue)]: \(warning.message)")
 }
 ```
 
+``TxValidatorReport/isValid`` says that no error was found. It does not say that everything was checked. Before you rely on the answer, for example before signing, ask for ``TxValidatorReport/isComplete`` as well.
+
+### Which era's rules
+
+With an `era` in the context, the transaction must be one that this era's ledger can read; otherwise the report has an `undecodableInEra` error. Without one, the latest era that can read it is used, and ``TransactionView/possibleEras`` names them.
+
 ### Partial validation
 
-If you don't have resolved UTxOs or the current slot, you can still run validation — rules that need those values skip gracefully:
+If you don't have resolved UTxOs or the current slot, you can still run validation — rules that need those values leave their checks out:
 
 ```swift
 // No resolved inputs: BalanceRule and CollateralRule will skip their checks
@@ -161,7 +169,7 @@ To run Plutus scripts, provide a `ChainContext` (from `SwiftCardanoChain`). The 
 import SwiftCardanoChain
 
 let blockfrost = BlockFrostChainContext(projectId: "mainnetXXX...")
-let protocolParams = try await blockfrost.protocolParameters()()
+let protocolParams = try await blockfrost.protocolParameters()
 
 let report = try await validator.validate(
     cborHex: rawTxHex,
@@ -175,7 +183,7 @@ let report = try await validator.validate(
 )
 ```
 
-Phase-2 runs after Phase-1. If Phase-1 finds hard errors, Phase-2 still runs independently.
+Phase-2 runs after Phase-1. If Phase-1 finds hard errors, Phase-2 still runs, except for a transaction over the maximum size. A script that could not be run is reported as a `scriptsNotEvaluated` error, since nothing says that it passes.
 
 > Note: Pass `chainContext: nil` (or use ``TxValidator/validatePhase1(cborHex:protocolParams:context:)`` directly) to skip Phase-2 entirely.
 

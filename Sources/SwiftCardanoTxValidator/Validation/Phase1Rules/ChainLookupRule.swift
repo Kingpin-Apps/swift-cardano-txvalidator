@@ -2,8 +2,8 @@ import Foundation
 import SwiftCardanoCore
 
 /// Reports each chain-state lookup that failed while the
-/// ``ValidationContext`` was built, so that a check reporting something as
-/// absent can be told apart from one whose data could not be read.
+/// ``ValidationContext`` was built. The checks that needed one are not made,
+/// so this is what tells that the result is not complete.
 public struct ChainLookupRule: ValidationRule {
     public let name = "chainLookup"
 
@@ -18,8 +18,8 @@ public struct ChainLookupRule: ValidationRule {
             ValidationError(
                 kind: .chainLookupFailed,
                 fieldPath: "context",
-                message: "Chain lookup failed: \(failure). Checks that depend on it may report it as absent.",
-                hint: "Retry once the chain backend is reachable.",
+                message: "Chain lookup failed: \(failure). Checks that depend on it were not made.",
+                hint: "It may not exist, or the chain backend may be unreachable or not support this query.",
                 isWarning: true
             )
         }

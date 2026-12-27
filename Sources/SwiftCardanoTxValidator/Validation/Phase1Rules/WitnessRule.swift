@@ -1,30 +1,34 @@
 import Foundation
 import SwiftCardanoCore
-import SwiftNaCl
+import SwiftCardanoUPLC
 
 /// Phase-1 structural checks on the transaction witness set.
 ///
-/// Checks (all purely structural — no chain state required beyond resolved inputs):
-/// - Missing script witnesses — every script-hash referenced by spending inputs or minting
-///   must have a corresponding script in the witness set or as an inline reference script
-/// - Extraneous script witnesses (warning) — scripts in witness set not referenced by
-///   any input, mint, cert, or withdrawal
-/// - Native script evaluation — each required native script's timelock / multisig
-///   predicates are checked against the transaction body
-/// - Missing datum — PlutusV1/V2 script-locked spending inputs must have their datum
-///   available (inline in the UTxO or as a datum witness in the witness set)
-/// - Extraneous datum witnesses (warning) — datums in the witness set not referenced
-///   by any spending input
-/// - Missing redeemer pre-check — if Plutus scripts are required but no redeemers are
-///   present at all, emit a `missingRedeemer` error
-/// - Extraneous redeemer pre-check (warning) — redeemers present but no Plutus scripts
-///   are referenced
+/// Everything a script has to agree to counts: spending inputs, minting
+/// policies, withdrawals, certificates, votes, and the guardrails script that a
+/// proposal names. Scripts come from the witness set and, from Babbage on, from
+/// the reference scripts on spending and reference inputs.
 ///
-/// The three "extraneous" checks compare what the transaction carries against what
-/// it requires, and what it requires is read off the resolved inputs. When a
-/// spending input cannot be resolved — the normal state of a transaction whose
-/// inputs are already spent — those comparisons are withheld and reported as not
-/// performed, rather than accusing the transaction of carrying something spare.
+/// Checks (all purely structural — no chain state required beyond resolved inputs):
+/// - Missing script — a script that is needed must be in the witness set or be a
+///   reference script
+/// - Extraneous script — a script in the witness set that is not needed, or that a
+///   reference script already provides
+/// - Native script evaluation — each needed native script's timelock / multisig
+///   predicates are checked against the transaction body
+/// - Missing datum — a Plutus-locked spending input that names a datum by its hash must
+///   have it in the witness set, and one locked by a PlutusV1/V2 script must have a datum
+/// - Extraneous datum — a datum in the witness set that no Plutus-locked spending input,
+///   output or reference input names
+/// - Missing redeemer — each thing a Plutus script has to agree to needs a redeemer
+/// - Extraneous redeemer — a redeemer that points at nothing a Plutus script has to
+///   agree to
+///
+/// The ledger refuses a transaction for each of these. Those that say something is
+/// not needed rest on knowing all that is, which is read off the resolved inputs. When
+/// one cannot be resolved — the normal state of a transaction whose inputs are already
+/// spent — they are withheld and reported as not performed, rather than accusing the
+/// transaction of carrying something spare.
 public struct WitnessRule: ValidationRule {
     public let name = "witness"
 
@@ -39,393 +43,204 @@ public struct WitnessRule: ValidationRule {
         let body = transaction.transactionBody
         let witnesses = transaction.transactionWitnessSet
         let era = context.era ?? .conway
+        let scripts = try TransactionScripts(transaction, context: context)
 
-        // Every "this is not needed" conclusion below rests on knowing what the
-        // transaction *does* need, and that is read off the resolved inputs. An
-        // input we could not resolve contributes nothing to the required set, so
-        // a script, datum or redeemer it alone justifies looks unused. Those
-        // conclusions are withheld rather than reported when that is the case —
-        // a validator must not call something extraneous on evidence it lacks.
-        let unresolvedSpendingInputs = Utils.unresolvedSpendingInputs(
-            transaction: transaction, resolvedInputs: context.resolvedInputs
-        )
-        let requirementsAreKnown = unresolvedSpendingInputs.isEmpty
-
-        // Build a map of resolved UTxOs keyed by "txId#index" for fast lookups.
-        let resolvedMap: [String: TransactionOutput] = Dictionary(
-            uniqueKeysWithValues: context.resolvedInputs.map { utxo in
-                ("\(utxo.input.transactionId)#\(utxo.input.index)", utxo.output)
-            }
-        )
-
-        // -----------------------------------------------------------------------
-        // MARK: 1. Collect required script hashes
-        // -----------------------------------------------------------------------
-
-        // Script hashes needed for Plutus-locked spending inputs + native-script inputs
-        var requiredScriptHashes: [String: String] = [:]   // hash_hex → fieldPath
-        // Sub-categories for Plutus scripts (to check redeemers / datums)
-        var plutusV1RequiredHashes: Set<String>  = []
-        var plutusV2RequiredHashes: Set<String>  = []
-        var plutusV3RequiredHashes: Set<String>  = []
-        var nativeScriptRequiredHashes: Set<String> = []
-
-        // Spending inputs
-        for (i, input) in body.inputs.asArray.enumerated() {
-            let key = "\(input.transactionId)#\(input.index)"
-            guard let output = resolvedMap[key] else { continue }
-            guard let paymentPart = output.address.paymentPart else { continue }
-            switch paymentPart {
-            case .scriptHash(let sh):
-                let hex = sh.payload.toHex
-                requiredScriptHashes[hex] = "transaction_body.inputs[\(i)]"
-                // We don't know the version from the address alone; we detect it below
-                // when we classify witnesses. Add to an "unclassified required" set.
-            case .verificationKeyHash:
-                break   // key-locked — no script required
-            }
+        // The first place that needs each script.
+        var needed: [String: String] = [:]
+        for purpose in scripts.purposes where needed[purpose.scriptHash] == nil {
+            needed[purpose.scriptHash] = purpose.fieldPath
         }
-
-        // Minting policy script hashes
-        if let mint = body.mint {
-            for (j, policyId) in mint.data.keys.enumerated() {
-                let hex = policyId.payload.toHex
-                requiredScriptHashes[hex] = "transaction_body.mint.policy[\(j)]"
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // MARK: 2. Collect available script hashes (witness set)
-        // -----------------------------------------------------------------------
-
-        // native scripts
-        var nativeScriptsByHash: [String: NativeScript] = [:]
-        for ns in witnesses.nativeScripts?.asList ?? [] {
-            if let sh = try? ns.scriptHash() {
-                let hex = sh.payload.toHex
-                nativeScriptsByHash[hex] = ns
-                nativeScriptRequiredHashes.insert(hex)
-            }
-        }
-
-        // Plutus V1
-        var plutusV1WitnessByHash: [String: PlutusV1Script] = [:]
-        for s in witnesses.plutusV1Script?.asList ?? [] {
-            if let sh = try? scriptHash(script: .plutusV1Script(s)) {
-                let hex = sh.payload.toHex
-                plutusV1WitnessByHash[hex] = s
-                plutusV1RequiredHashes.insert(hex)
-            }
-        }
-
-        // Plutus V2 (Babbage+)
-        var plutusV2WitnessByHash: [String: PlutusV2Script] = [:]
-        if era >= .babbage {
-            for s in witnesses.plutusV2Script?.asList ?? [] {
-                if let sh = try? scriptHash(script: .plutusV2Script(s)) {
-                    let hex = sh.payload.toHex
-                    plutusV2WitnessByHash[hex] = s
-                    plutusV2RequiredHashes.insert(hex)
-                }
-            }
-        }
-
-        // Plutus V3 (Conway+)
-        var plutusV3WitnessByHash: [String: PlutusV3Script] = [:]
-        if era >= .conway {
-            for s in witnesses.plutusV3Script?.asList ?? [] {
-                if let sh = try? scriptHash(script: .plutusV3Script(s)) {
-                    let hex = sh.payload.toHex
-                    plutusV3WitnessByHash[hex] = s
-                    plutusV3RequiredHashes.insert(hex)
-                }
-            }
-        }
-
-        // Inline reference scripts on resolved UTxOs
-        var referenceScriptHashes: Set<String> = []
-        for utxo in context.resolvedInputs {
-            if let inlineScript = utxo.output.script {
-                if let sh = try? scriptHash(script: inlineScript) {
-                    referenceScriptHashes.insert(sh.payload.toHex)
-                }
-            }
-        }
-
-        let allAvailableHashes: Set<String> = Set(nativeScriptsByHash.keys)
-            .union(Set(plutusV1WitnessByHash.keys))
-            .union(Set(plutusV2WitnessByHash.keys))
-            .union(Set(plutusV3WitnessByHash.keys))
-            .union(referenceScriptHashes)
 
         var issues: [ValidationError] = []
-        /// Findings that only hold if the required-script set is complete.
+        /// Findings that only hold if everything the transaction needs is known.
         var unusedFindings: [ValidationError] = []
 
         // -----------------------------------------------------------------------
-        // MARK: 3. Missing script witnesses
+        // MARK: 1. Missing scripts
         // -----------------------------------------------------------------------
-        // From Babbage on, a script may also be carried by any spending or
-        // reference input as a reference script. While one of those is
-        // unresolved, a script not found may be sitting in it, so its absence
-        // is reported as a warning rather than an error.
-        let resolvedKeys = Set(resolvedMap.keys)
-        let scriptSourceInputs = body.inputs.asArray + (body.referenceInputs?.asList ?? [])
-        let scriptSourcesKnown = era < .babbage
-            || scriptSourceInputs.allSatisfy { resolvedKeys.contains("\($0.transactionId)#\($0.index)") }
-        for (hashHex, fieldPath) in requiredScriptHashes {
-            if !allAvailableHashes.contains(hashHex) {
-                if scriptSourcesKnown {
-                    issues.append(ValidationError(
-                        kind: .missingScript,
-                        fieldPath: fieldPath,
-                        message: "Script \(hashHex) is required but not present in the witness "
-                            + "set or as an inline reference script in any resolved input.",
-                        hint: "Include the script in the witness set "
-                            + "or provide a reference input with the script inline."
-                    ))
-                } else {
-                    issues.append(ValidationError(
-                        kind: .missingScript,
-                        fieldPath: fieldPath,
-                        message: "Script \(hashHex) is required and is not in the witness set; "
-                            + "it may be a reference script on an input that was not resolved.",
-                        hint: "Resolve every spending and reference input to confirm the script is available.",
-                        isWarning: true
-                    ))
-                }
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // MARK: 4. Extraneous script witnesses (warning)
-        // -----------------------------------------------------------------------
-        let allWitnessHashes: Set<String> = Set(nativeScriptsByHash.keys)
-            .union(Set(plutusV1WitnessByHash.keys))
-            .union(Set(plutusV2WitnessByHash.keys))
-            .union(Set(plutusV3WitnessByHash.keys))
-
-        for unusedHash in allWitnessHashes.subtracting(requiredScriptHashes.keys) {
-            unusedFindings.append(ValidationError(
-                kind: .extraneousScript,
-                fieldPath: "transaction_witness_set.scripts",
-                message: "Script \(unusedHash) is present in the witness set but not "
-                    + "required by any spending input, minting policy, cert, or withdrawal.",
-                hint: "Remove unreferenced scripts from the witness set to reduce transaction size.",
-                isWarning: true
-            ))
-        }
-
-        // -----------------------------------------------------------------------
-        // MARK: 5. Native script evaluation
-        // -----------------------------------------------------------------------
-        // Build the set of vkey hashes from the witness set (Blake2b-224 of each vkey).
-        var witnessedKeyHashes: Set<String> = []
-        for vkw in witnesses.vkeyWitnesses?.asList ?? [] {
-            let keyBytes = vkw.vkey.payload
-            if let hashBytes = try? Hash().blake2b(
-                data: keyBytes, digestSize: 28, encoder: RawEncoder.self
-            ) {
-                witnessedKeyHashes.insert(hashBytes.toHex)
-            }
-        }
-
-        for (hashHex, nativeScript) in nativeScriptsByHash {
-            // Only evaluate if this script is actually required.
-            guard requiredScriptHashes[hashHex] != nil else { continue }
-            let fieldPath = requiredScriptHashes[hashHex] ?? "transaction_witness_set.nativeScript"
-            let passed = evaluateNativeScript(
-                nativeScript,
-                body: body,
-                witnessedKeyHashes: witnessedKeyHashes
-            )
-            if !passed {
+        // From Babbage on, a script may also be a reference script on any
+        // spending or reference input. While one of those is unresolved, a
+        // script not found may be sitting in it, so its absence is reported as
+        // a warning rather than an error.
+        for (hash, fieldPath) in needed.sorted(by: { $0.key < $1.key }) where scripts.script(hash) == nil {
+            if era < .babbage || scripts.sourcesAreKnown {
                 issues.append(ValidationError(
-                    kind: .nativeScriptFailed,
+                    kind: .missingScript,
                     fieldPath: fieldPath,
-                    message: "Native script \(hashHex) evaluation failed: "
-                        + nativeScriptFailReason(nativeScript, body: body, witnessedKeyHashes: witnessedKeyHashes),
-                    hint: "Ensure the transaction satisfies all script conditions: "
-                        + "required signatures are present and validity interval bounds match timelock bounds."
+                    message: "Script \(hash) is required but not present in the witness "
+                        + "set or as an inline reference script in any resolved spending or reference input.",
+                    hint: "Include the script in the witness set "
+                        + "or provide a reference input with the script inline."
                 ))
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // MARK: 6. Missing datum witnesses (PlutusV1/V2 inputs require a datum)
-        // -----------------------------------------------------------------------
-        // Build the set of datum hashes present in the witness set.
-        var witnessedDatumHashes: Set<String> = []
-        var witnessedDatumData: Set<String> = []  // by CBOR hex
-        for pd in witnesses.plutusData?.asList ?? [] {
-            // Hash the datum to compare against UTxO datum hash references.
-            if let hashData = try? Hash().blake2b(
-                data: (try? pd.toCBORData()) ?? Data(),
-                digestSize: 32, encoder: RawEncoder.self
-            ) {
-                witnessedDatumHashes.insert(hashData.toHex)
-            }
-            if let cborHex = (try? pd.toCBORData()).map({ $0.toHex }) {
-                witnessedDatumData.insert(cborHex)
-            }
-        }
-
-        // Collect datum hashes referenced by spending inputs (for extraneous-datum check).
-        var referencedDatumHashes: Set<String> = []
-
-        for (i, input) in body.inputs.asArray.enumerated() {
-            let key = "\(input.transactionId)#\(input.index)"
-            guard let output = resolvedMap[key] else { continue }
-            guard let paymentPart = output.address.paymentPart else { continue }
-            guard case .scriptHash(let sh) = paymentPart else { continue }
-
-            let hashHex = sh.payload.toHex
-
-            // Determine if this is a PlutusV1/V2 script (which requires a datum).
-            let isPlutusV1 = plutusV1WitnessByHash[hashHex] != nil
-                || (referenceScriptHashes.contains(hashHex) && isPlutusV1InResolved(hashHex, resolvedInputs: context.resolvedInputs))
-            let isPlutusV2 = plutusV2WitnessByHash[hashHex] != nil
-                || (referenceScriptHashes.contains(hashHex) && isPlutusV2InResolved(hashHex, resolvedInputs: context.resolvedInputs))
-            // PlutusV3 does not require a separate datum; skip.
-
-            guard isPlutusV1 || isPlutusV2 else { continue }
-
-            // Check datum availability.
-            let hasDatumInline: Bool
-            let hasDatumHash: Bool
-
-            if let datumOption = output.datumOption {
-                switch datumOption.datum {
-                case .data:
-                    // Inline datums are only valid in Babbage+
-                    hasDatumInline = era >= .babbage
-                    hasDatumHash   = false
-                case .datumHash(let dh):
-                    hasDatumInline = false
-                    hasDatumHash   = true
-                    referencedDatumHashes.insert(dh.payload.toHex)
-                    // Check if datum is in witness set.
-                    if !witnessedDatumHashes.contains(dh.payload.toHex) {
-                        issues.append(ValidationError(
-                            kind: .missingDatum,
-                            fieldPath: "transaction_body.inputs[\(i)]",
-                            message: "Input \(key) references datum hash \(dh.payload.toHex) "
-                                + "but no matching datum is present in the transaction witness set.",
-                            hint: "Include the datum bytes corresponding to hash \(dh.payload.toHex) "
-                                + "in the transaction witness set, or use an inline datum."
-                        ))
-                    }
-                }
-            } else if let dh = output.datumHash {
-                // Legacy pre-Babbage style: datum hash stored directly on the output
-                // (also used by chain backends like Blockfrost that populate datumHash
-                // rather than datumOption for non-inline datums).
-                hasDatumInline = false
-                hasDatumHash   = true
-                referencedDatumHashes.insert(dh.payload.toHex)
-                if !witnessedDatumHashes.contains(dh.payload.toHex) {
-                    issues.append(ValidationError(
-                        kind: .missingDatum,
-                        fieldPath: "transaction_body.inputs[\(i)]",
-                        message: "Input \(key) references datum hash \(dh.payload.toHex) "
-                            + "but no matching datum is present in the transaction witness set.",
-                        hint: "Include the datum bytes corresponding to hash \(dh.payload.toHex) "
-                            + "in the transaction witness set, or use an inline datum."
-                    ))
-                }
             } else {
-                hasDatumInline = false
-                hasDatumHash   = false
-            }
-
-            // For PlutusV1/V2 inputs, a datum (inline or witness-set) is required.
-            if !hasDatumInline && !hasDatumHash {
                 issues.append(ValidationError(
-                    kind: .missingDatum,
-                    fieldPath: "transaction_body.inputs[\(i)]",
-                    message: "Script-locked input \(key) (script \(hashHex)) requires a datum "
-                        + "but none is provided inline or in the transaction witness set.",
-                    hint: "Add an inline datum to the UTxO or include the datum in the transaction witness set."
-                ))
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // MARK: 7. Extraneous datum witnesses (warning)
-        // -----------------------------------------------------------------------
-        for pd in witnesses.plutusData?.asList ?? [] {
-            guard let cborData = try? pd.toCBORData() else { continue }
-            guard let hashBytes = try? Hash().blake2b(
-                data: cborData, digestSize: 32, encoder: RawEncoder.self
-            ) else { continue }
-            let hashHex = hashBytes.toHex
-            if !referencedDatumHashes.contains(hashHex) {
-                unusedFindings.append(ValidationError(
-                    kind: .extraneousDatum,
-                    fieldPath: "transaction_witness_set.plutusData",
-                    message: "Datum with hash \(hashHex) is present in the witness set but "
-                        + "not referenced by any spending input.",
-                    hint: "Remove unreferenced datums from the witness set to reduce transaction size.",
+                    kind: .missingScript,
+                    fieldPath: fieldPath,
+                    message: "Script \(hash) is required and is not in the witness set; "
+                        + "it may be a reference script on an input that was not resolved.",
+                    hint: "Resolve every spending and reference input to confirm the script is available.",
                     isWarning: true
                 ))
             }
         }
 
         // -----------------------------------------------------------------------
-        // MARK: 8. Missing redeemer pre-check
+        // MARK: 2. Extraneous scripts
         // -----------------------------------------------------------------------
-        let hasPlutusRequired = !Set(requiredScriptHashes.keys)
-            .intersection(
-                Set(plutusV1WitnessByHash.keys)
-                    .union(Set(plutusV2WitnessByHash.keys))
-                    .union(Set(plutusV3WitnessByHash.keys))
-                    .union(referenceScriptHashes)
-            ).isEmpty
+        for hash in scripts.witnesses.keys.sorted() {
+            if needed[hash] == nil {
+                unusedFindings.append(ValidationError(
+                    kind: .extraneousScript,
+                    fieldPath: "transaction_witness_set.scripts",
+                    message: "Script \(hash) is present in the witness set but nothing "
+                        + "in the transaction needs it.",
+                    hint: "Remove unreferenced scripts from the witness set."
+                ))
+            } else if scripts.references[hash] != nil {
+                issues.append(ValidationError(
+                    kind: .extraneousScript,
+                    fieldPath: "transaction_witness_set.scripts",
+                    message: "Script \(hash) is present in the witness set although a spending or "
+                        + "reference input already provides it as a reference script.",
+                    hint: "Remove the script from the witness set."
+                ))
+            }
+        }
 
-        if hasPlutusRequired && witnesses.redeemers == nil {
+        // -----------------------------------------------------------------------
+        // MARK: 3. Native script evaluation
+        // -----------------------------------------------------------------------
+        let signed = Set((witnesses.vkeyWitnesses?.asList ?? []).compactMap {
+            RequiredWitnesses.keyHash($0.vkey.payload)
+        })
+        for (hash, fieldPath) in needed.sorted(by: { $0.key < $1.key }) {
+            guard case .nativeScript(let script)? = scripts.script(hash),
+                !script.isSatisfied(signedBy: signed, validFrom: body.validityStart, validUntil: body.ttl)
+            else { continue }
             issues.append(ValidationError(
-                kind: .missingRedeemer,
-                fieldPath: "transaction_witness_set.redeemers",
-                message: "Transaction spends Plutus-script-locked inputs or mints tokens "
-                    + "with Plutus policies, but no redeemers are present in the witness set.",
-                hint: "Add a redeemer for each Plutus script invocation."
+                kind: .nativeScriptFailed,
+                fieldPath: fieldPath,
+                message: "Native script \(hash) evaluation failed: "
+                    + failReason(script, body: body, signed: signed),
+                hint: "Ensure the transaction satisfies all script conditions: "
+                    + "required signatures are present and validity interval bounds match timelock bounds."
             ))
         }
 
         // -----------------------------------------------------------------------
-        // MARK: 9. Extraneous redeemer pre-check (warning)
+        // MARK: 4. Datums
         // -----------------------------------------------------------------------
-        if witnesses.redeemers != nil && !hasPlutusRequired {
+        // The ledger knows a datum by the hash of its bytes as written.
+        let witnessedDatums = (try witnesses.plutusDataHashes() ?? []).map { $0.payload.toHex }
+        var knownDatums = Set<String>()
+
+        for (i, input) in body.inputs.asArray.enumerated() {
+            guard let output = context.output(of: input),
+                case .scriptHash(let scriptHash)? = output.address.paymentPart
+            else { continue }
+            let hash = scriptHash.payload.toHex
+            guard let script = scripts.script(hash), let version = Utils.plutusVersion(of: script) else {
+                // Whether its datum is needed depends on the script's language.
+                if let datumHash = datumHash(of: output), scripts.script(hash) == nil { knownDatums.insert(datumHash) }
+                continue
+            }
+
+            let name = "\(input.transactionId)#\(input.index)"
+            if let datumHash = datumHash(of: output) {
+                knownDatums.insert(datumHash)
+                if !witnessedDatums.contains(datumHash) {
+                    issues.append(ValidationError(
+                        kind: .missingDatum,
+                        fieldPath: "transaction_body.inputs[\(i)]",
+                        message: "Input \(name) references datum hash \(datumHash) "
+                            + "but no matching datum is present in the transaction witness set.",
+                        hint: "Include the datum bytes corresponding to hash \(datumHash) "
+                            + "in the transaction witness set, or use an inline datum."
+                    ))
+                }
+            } else if version < 3, !(era >= .babbage && hasInlineDatum(output)) {
+                // A PlutusV3 script can be spent from without a datum.
+                issues.append(ValidationError(
+                    kind: .missingDatum,
+                    fieldPath: "transaction_body.inputs[\(i)]",
+                    message: "Script-locked input \(name) (script \(hash)) requires a datum "
+                        + "but its output has none, inline or by hash.",
+                    hint: "A PlutusV1 or PlutusV2 script cannot be spent from an output without a datum."
+                ))
+            }
+        }
+
+        // A datum may also be there for a script to read: one that an output
+        // or, from Babbage on, a reference input names by its hash.
+        var readable = body.outputs + (body.collateralReturn.map { [$0] } ?? [])
+        if era >= .babbage {
+            readable += (body.referenceInputs?.asList ?? []).compactMap(context.output)
+        }
+        knownDatums.formUnion(readable.compactMap(datumHash))
+        let datumSourcesAreKnown = scripts.sourcesAreKnown
+        var unknownDatums: [ValidationError] = []
+        for hash in witnessedDatums where !knownDatums.contains(hash) {
+            unknownDatums.append(ValidationError(
+                kind: .extraneousDatum,
+                fieldPath: "transaction_witness_set.plutusData",
+                message: "Datum with hash \(hash) is present in the witness set but "
+                    + "no Plutus-locked spending input, output or reference input names it.",
+                hint: "Remove unreferenced datums from the witness set."
+            ))
+        }
+
+        // -----------------------------------------------------------------------
+        // MARK: 5. Redeemers
+        // -----------------------------------------------------------------------
+        let plutusPurposes = scripts.purposes.filter {
+            scripts.script($0.scriptHash).flatMap(Utils.plutusVersion) != nil
+        }
+        // A redeemer for a script that was not found may be right.
+        let expected = Set(plutusPurposes.map(\.pointer)).union(scripts.missing.map(\.pointer))
+        let redeemers = PhaseTwo.redeemers(of: transaction)
+        let present = Set(redeemers.compactMap { redeemer in
+            redeemer.tag.map { RedeemerPointer(tag: $0, index: redeemer.index) }
+        })
+
+        for purpose in plutusPurposes where !present.contains(purpose.pointer) {
+            issues.append(.missingRedeemer(scriptHash: purpose.scriptHash, pointer: purpose.pointer))
+        }
+        for pointer in present.subtracting(expected).sorted(by: { "\($0)" < "\($1)" }) {
             unusedFindings.append(ValidationError(
                 kind: .extraneousRedeemer,
                 fieldPath: "transaction_witness_set.redeemers",
-                message: "Redeemers are present in the witness set but no Plutus scripts "
-                    + "are required by the resolved inputs or minting policies.",
-                hint: "Remove the redeemers if no Plutus scripts are being executed.",
-                isWarning: true
+                message: "Redeemer \(pointer) is present in the witness set but no Plutus script "
+                    + "has to agree to what it points at.",
+                hint: "Remove the redeemer, or correct its tag and index."
             ))
         }
 
         // -----------------------------------------------------------------------
-        // MARK: 10. Report the "unused" findings only if they can be trusted
+        // MARK: 6. Report the "unused" findings only if they can be trusted
         // -----------------------------------------------------------------------
-        if requirementsAreKnown {
+        var withheld: [ValidationError] = []
+        if scripts.unresolvedSpendingInputs.isEmpty {
             issues.append(contentsOf: unusedFindings)
-        } else if !unusedFindings.isEmpty {
+        } else {
+            withheld += unusedFindings
+        }
+        if datumSourcesAreKnown {
+            issues.append(contentsOf: unknownDatums)
+        } else {
+            withheld += unknownDatums
+        }
+        if !withheld.isEmpty {
             // Each of these would have accused the transaction of carrying
             // something it does not need, on the strength of inputs we never saw.
             // One honest note replaces them.
-            let names = unresolvedSpendingInputs
-                .map { "\($0.transactionId)#\($0.index)" }
-                .joined(separator: ", ")
-            let kinds = Set(unusedFindings.map { $0.kind.description })
-                .sorted()
-                .joined(separator: ", ")
+            let unresolved = scripts.unresolvedSpendingInputs + scripts.unresolvedReferenceInputs
+            let names = unresolved.map { "\($0.transactionId)#\($0.index)" }.joined(separator: ", ")
+            let kinds = Set(withheld.map { $0.kind.description }).sorted().joined(separator: ", ")
             issues.append(ValidationError(
                 kind: .cannotCheckUnusedWitnesses,
                 fieldPath: "transaction_witness_set",
-                message: "\(unusedFindings.count) unused-witness check(s) were not performed "
-                    + "(\(kinds)): \(unresolvedSpendingInputs.count) spending input(s) could not "
+                message: "\(withheld.count) unused-witness check(s) were not performed "
+                    + "(\(kinds)): \(unresolved.count) input(s) could not "
                     + "be resolved (\(names)), so what this transaction requires is not fully "
                     + "known. Nothing here has been shown to be unnecessary.",
                 hint: "Resolve the inputs against a chain context that still has them — a UTxO "
@@ -436,101 +251,54 @@ public struct WitnessRule: ValidationRule {
 
         return issues
     }
-}
 
-// MARK: - Native script evaluation
+    // MARK: - Helpers
 
-/// Returns `true` if the native script is satisfied by the transaction body and witness set.
-private func evaluateNativeScript(
-    _ script: NativeScript,
-    body: TransactionBody,
-    witnessedKeyHashes: Set<String>
-) -> Bool {
-    switch script {
-    case .scriptPubkey(let sp):
-        return witnessedKeyHashes.contains(sp.keyHash.payload.toHex)
-
-    case .scriptAll(let sa):
-        return sa.scripts.allSatisfy {
-            evaluateNativeScript($0, body: body, witnessedKeyHashes: witnessedKeyHashes)
+    /// The hash (hex) by which an output names its datum, if it does.
+    private func datumHash(of output: TransactionOutput) -> String? {
+        if let option = output.datumOption {
+            guard case .datumHash(let hash) = option.datum else { return nil }
+            return hash.payload.toHex
         }
+        // Before Babbage, and from chain backends that fill in this field.
+        return output.datumHash?.payload.toHex
+    }
 
-    case .scriptAny(let sa):
-        return sa.scripts.contains {
-            evaluateNativeScript($0, body: body, witnessedKeyHashes: witnessedKeyHashes)
+    private func hasInlineDatum(_ output: TransactionOutput) -> Bool {
+        if case .data? = output.datumOption?.datum { true } else { false }
+    }
+
+    /// A human-readable reason why a native script failed.
+    private func failReason(_ script: NativeScript, body: TransactionBody, signed: Set<String>) -> String {
+        switch script {
+        case .scriptPubkey(let key):
+            return "required key \(key.keyHash.payload.toHex) is not in the witness set"
+        case .scriptAll:
+            return "one or more sub-scripts of 'all' failed"
+        case .scriptAny:
+            return "no sub-script of 'any' succeeded"
+        case .scriptNofK(let nOfK):
+            let passed = nOfK.scripts.count {
+                $0.isSatisfied(signedBy: signed, validFrom: body.validityStart, validUntil: body.ttl)
+            }
+            return "\(passed) of \(nOfK.required) required sub-scripts passed"
+        case .invalidBefore(let bound):
+            return "validityStart (\(body.validityStart.map { "\($0)" } ?? "nil")) must be >= \(bound.slot)"
+        case .invalidHereAfter(let bound):
+            return "ttl (\(body.ttl.map { "\($0)" } ?? "nil")) must be <= \(bound.slot)"
         }
-
-    case .scriptNofK(let snk):
-        let passCount = snk.scripts.filter {
-            evaluateNativeScript($0, body: body, witnessedKeyHashes: witnessedKeyHashes)
-        }.count
-        return passCount >= snk.required
-
-    case .invalidBefore(let bs):
-        // The transaction must be valid FROM `slot` onwards.
-        // The body's validityStart must be present and >= slot.
-        guard let validityStart = body.validityStart else { return false }
-        return Int(validityStart) >= bs.slot
-
-    case .invalidHereAfter(let afs):
-        // The transaction must expire AT OR BEFORE `slot`.
-        // The body's ttl must be present and <= slot.
-        guard let ttl = body.ttl else { return false }
-        return Int(ttl) <= afs.slot
     }
 }
 
-/// Returns a human-readable reason why a native script failed.
-private func nativeScriptFailReason(
-    _ script: NativeScript,
-    body: TransactionBody,
-    witnessedKeyHashes: Set<String>
-) -> String {
-    switch script {
-    case .scriptPubkey(let sp):
-        return "required key \(sp.keyHash.payload.toHex) is not in the witness set"
-    case .scriptAll:
-        return "one or more sub-scripts of 'all' failed"
-    case .scriptAny:
-        return "no sub-script of 'any' succeeded"
-    case .scriptNofK(let snk):
-        let passCount = snk.scripts.filter {
-            evaluateNativeScript($0, body: body, witnessedKeyHashes: witnessedKeyHashes)
-        }.count
-        return "\(passCount) of \(snk.required) required sub-scripts passed"
-    case .invalidBefore(let bs):
-        let vs = body.validityStart.map { String($0) } ?? "nil"
-        return "validityStart (\(vs)) must be >= \(bs.slot)"
-    case .invalidHereAfter(let afs):
-        let ttl = body.ttl.map { String($0) } ?? "nil"
-        return "ttl (\(ttl)) must be <= \(afs.slot)"
+extension ValidationError {
+    /// The finding for a Plutus script that has to run and has no redeemer.
+    /// Phase 1 and phase 2 both find it, so both say it in the same words.
+    static func missingRedeemer(scriptHash: String, pointer: RedeemerPointer) -> ValidationError {
+        ValidationError(
+            kind: .missingRedeemer,
+            fieldPath: "transaction_witness_set.redeemers",
+            message: "Script \(scriptHash) must run for \(pointer), but the transaction has no redeemer for it.",
+            hint: "Add a redeemer for each thing a Plutus script has to agree to."
+        )
     }
-}
-
-// MARK: - Reference script version detection helpers
-
-/// Returns `true` if the UTxO at `hashHex` in `resolvedInputs` has a PlutusV1 inline script.
-private func isPlutusV1InResolved(_ hashHex: String, resolvedInputs: [UTxO]) -> Bool {
-    for utxo in resolvedInputs {
-        guard let s = utxo.output.script else { continue }
-        if case .plutusV1Script = s,
-           let sh = try? scriptHash(script: s),
-           sh.payload.toHex == hashHex {
-            return true
-        }
-    }
-    return false
-}
-
-/// Returns `true` if the UTxO at `hashHex` in `resolvedInputs` has a PlutusV2 inline script.
-private func isPlutusV2InResolved(_ hashHex: String, resolvedInputs: [UTxO]) -> Bool {
-    for utxo in resolvedInputs {
-        guard let s = utxo.output.script else { continue }
-        if case .plutusV2Script = s,
-           let sh = try? scriptHash(script: s),
-           sh.payload.toHex == hashHex {
-            return true
-        }
-    }
-    return false
 }

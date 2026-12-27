@@ -229,7 +229,7 @@ struct Phase2ValidatorTests {
 
         let outcome = try await Phase2Validator().evaluate(transaction: tx, resolvedInputs: [utxo], chainContext: ctx)
         let result = try #require(outcome.redeemerEvalResults.first)
-        #expect(result.passed)
+        #expect(!result.passed)
         #expect(result.budgetMeasured)
         #expect(result.exceedsDeclared)
         #expect(outcome.result.errors.contains { $0.kind == .executionBudgetExceeded })

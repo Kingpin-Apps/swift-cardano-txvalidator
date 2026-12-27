@@ -28,7 +28,8 @@ let report = try await validator.validate(
 )
 
 if report.isValid {
-    print("Transaction is valid")
+    // `isComplete` is false if a check could not be made.
+    print(report.isComplete ? "Transaction is valid" : "No errors found, but not everything was checked")
 } else {
     for error in report.allErrors {
         print("[\(error.kind)] \(error.fieldPath): \(error.message)")
@@ -76,12 +77,15 @@ if report.isValid {
 - ``ValidityIntervalRule``
 - ``RequiredSignersRule``
 - ``WitnessRule``
+- ``ScriptWellFormednessRule``
+- ``ValidityFlagRule``
 - ``SignatureRule``
 - ``OutputValueRule``
 - ``NetworkIdRule``
 - ``RegistrationRule``
 - ``GovernanceProposalRule``
 - ``VotingRule``
+- ``ChainLookupRule``
 
 ### Chain-State Context Types
 

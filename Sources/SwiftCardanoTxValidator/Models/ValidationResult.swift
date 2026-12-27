@@ -1,14 +1,24 @@
 import Foundation
 
 /// The outcome of a validation pass — either clean or carrying a list of errors/warnings.
+///
+/// `.invalid` carries whatever was found, warnings included, so ask ``isValid``
+/// for the verdict rather than which case it is.
 public enum ValidationResult: Sendable {
+    /// Nothing was found.
     case valid
+    /// Something was found: errors, warnings or both.
     case invalid([ValidationError])
 
-    public var isValid: Bool {
-        if case .valid = self { return true }
-        return false
-    }
+    /// Whether no hard error was found. Warnings do not count.
+    ///
+    /// A check that could not be made is a warning too, so where the answer
+    /// matters ask for ``isComplete`` as well.
+    public var isValid: Bool { errors.isEmpty }
+
+    /// Whether every check was made. `false` when one had to be left out,
+    /// because an input was not resolved or chain state could not be read.
+    public var isComplete: Bool { !allIssues.contains(where: \.isUnfinishedCheck) }
 
     public var errors: [ValidationError] {
         guard case .invalid(let errs) = self else { return [] }
@@ -36,24 +46,15 @@ extension ValidationResult: Codable {
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let status = try container.decode(String.self, forKey: .status)
-        if status == "valid" {
-            self = .valid
-        } else {
-            let issues = try container.decode([ValidationError].self, forKey: .issues)
-            self = .invalid(issues)
-        }
+        let issues = try container.decodeIfPresent([ValidationError].self, forKey: .issues) ?? []
+        self = status == "valid" && issues.isEmpty ? .valid : .invalid(issues)
     }
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case .valid:
-            try container.encode("valid", forKey: .status)
-            try container.encode([ValidationError](), forKey: .issues)
-        case .invalid(let issues):
-            try container.encode("invalid", forKey: .status)
-            try container.encode(issues, forKey: .issues)
-        }
+        // The status is the verdict: warnings alone leave it "valid".
+        try container.encode(isValid ? "valid" : "invalid", forKey: .status)
+        try container.encode(allIssues, forKey: .issues)
     }
 }
 

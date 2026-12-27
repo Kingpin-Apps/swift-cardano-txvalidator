@@ -86,7 +86,7 @@ struct BalanceRuleTests {
 
     // MARK: - Deposit mismatch — Unregister cert
 
-    @Test("BalanceRule emits depositMismatch when Unregister cert refund != stakeAddressDeposit")
+    @Test("BalanceRule emits depositMismatch when Unregister cert refund != the deposit that was paid")
     func unregisterRefundMismatch() throws {
         let pp = try loadProtocolParams()
         let rule = BalanceRule()
@@ -115,7 +115,8 @@ struct BalanceRuleTests {
         )
         let tx = Transaction(transactionBody: body, transactionWitnessSet: TransactionWitnessSet())
 
-        let issues = try rule.validate(transaction: tx, context: ValidationContext(), protocolParams: pp)
+        let issues = try rule.validate(transaction: tx, context: ValidationContext(accountContexts: [AccountInputContext(
+            rewardAddress: "e0" + String(repeating: "11", count: 28), isRegistered: true, payedDeposit: 2_000_000)]), protocolParams: pp)
         let depositIssues = issues.filter { $0.kind == .depositMismatch }
         #expect(!depositIssues.isEmpty, "Expected depositMismatch for wrong Unregister refund")
     }
@@ -160,7 +161,7 @@ struct BalanceRuleTests {
 
     // MARK: - Deposit mismatch — UnRegisterDRep cert
 
-    @Test("BalanceRule emits depositMismatch when UnRegisterDRep cert refund != dRepDeposit")
+    @Test("BalanceRule emits depositMismatch when UnRegisterDRep cert refund != the deposit that was paid")
     func unRegisterDRepRefundMismatch() throws {
         let pp = try loadProtocolParams()
         let rule = BalanceRule()
@@ -191,7 +192,8 @@ struct BalanceRuleTests {
         )
         let tx = Transaction(transactionBody: body, transactionWitnessSet: TransactionWitnessSet())
 
-        let issues = try rule.validate(transaction: tx, context: ValidationContext(), protocolParams: pp)
+        let issues = try rule.validate(transaction: tx, context: ValidationContext(drepContexts: [DRepInputContext(
+            drepId: String(repeating: "13", count: 28), isRegistered: true, payedDeposit: 500_000_000)]), protocolParams: pp)
         let depositIssues = issues.filter { $0.kind == .depositMismatch }
         #expect(!depositIssues.isEmpty, "Expected depositMismatch for wrong UnRegisterDRep refund")
     }
@@ -257,8 +259,7 @@ struct BalanceRuleTests {
         let pp = try loadProtocolParams()
         let rule = BalanceRule()
 
-        let rewardAccountData = Data(repeating: 0xC0, count: 29)
-        _ = rewardAccountData.toHexString()
+        let rewardAccountData = Data([0xE0] + [UInt8](repeating: 0xC0, count: 28))
 
         let txId = TransactionId(payload: Data(repeating: 0xB3, count: 32))
         let input = TransactionInput(transactionId: txId, index: 0)
@@ -294,7 +295,7 @@ struct BalanceRuleTests {
         let pp = try loadProtocolParams()
         let rule = BalanceRule()
 
-        let rewardAccountData = Data(repeating: 0xC1, count: 29)
+        let rewardAccountData = Data([0xE0] + [UInt8](repeating: 0xC1, count: 28))
         let rewardAddress = rewardAccountData.toHexString()
 
         let txId = TransactionId(payload: Data(repeating: 0xB4, count: 32))
@@ -335,7 +336,7 @@ struct BalanceRuleTests {
         let pp = try loadProtocolParams()
         let rule = BalanceRule()
 
-        let rewardAccountData = Data(repeating: 0xC2, count: 29)
+        let rewardAccountData = Data([0xE0] + [UInt8](repeating: 0xC2, count: 28))
         let rewardAddress = rewardAccountData.toHexString()
 
         let txId = TransactionId(payload: Data(repeating: 0xB5, count: 32))

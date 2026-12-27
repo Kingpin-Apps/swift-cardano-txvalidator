@@ -194,7 +194,8 @@ public enum Utils {
             let countEveryReferenceScript =
                 assumingUnresolvedInputsUseReferenceScripts && !inputsAreComplete
 
-            for utxo in resolvedInputs {
+            // A script on a collateral input is not available to the transaction.
+            for utxo in TransactionScripts.scriptSources(of: transaction.transactionBody, in: resolvedInputs) {
                 guard let script = utxo.output.script,
                       let version = plutusVersion(of: script),
                       let hash = try? scriptHash(script: script),
@@ -214,12 +215,6 @@ public enum Utils {
         return costModels
     }
 
-    /// Spending inputs with no resolved UTxO behind them.
-    ///
-    /// These are the inputs whose addresses — and so whose script hashes — are
-    /// unknown, which is what makes the language views uncertain. Collateral and
-    /// reference inputs are not included: neither contributes a script hash that
-    /// the transaction is required to satisfy.
     /// The size of a transaction as the ledger measures it for its fee and
     /// against the maximum transaction size.
     ///
@@ -248,6 +243,18 @@ public enum Utils {
         return 1 + body.count + witnesses.count + auxiliary.count
     }
 
+    /// Whether these bytes are a reward account: a header that says so, with a
+    /// network the ledger knows, and a 28-byte hash.
+    static func isRewardAccount(_ account: RewardAccount) -> Bool {
+        account.count == 29 && account[account.startIndex] & 0xEE == 0xE0
+    }
+
+    /// Spending inputs with no resolved UTxO behind them.
+    ///
+    /// These are the inputs whose addresses — and so whose script hashes — are
+    /// unknown. Collateral and reference inputs are not included: neither
+    /// contributes a script hash that the transaction is required to satisfy,
+    /// though a reference input may hold a script that it needs.
     public static func unresolvedSpendingInputs(
         transaction: Transaction?,
         resolvedInputs: [UTxO]
@@ -273,84 +280,19 @@ public enum Utils {
 
     /// Hex-encoded hashes of every script the transaction needs in order to
     /// validate: script-locked spending inputs, minting policies, script
-    /// stake credentials in withdrawals and certificates, and script voters.
+    /// credentials in withdrawals and certificates, script voters, and the
+    /// guardrails script a proposal names.
     ///
     /// The script itself may live in the witness set or in a reference input.
     public static func requiredScriptHashes(
         transaction: Transaction,
         resolvedInputs: [UTxO] = []
     ) -> Set<String> {
-        let body = transaction.transactionBody
-        var hashes = Set<String>()
-
-        // Script-locked spending inputs.
-        let resolvedMap: [String: TransactionOutput] = Dictionary(
-            resolvedInputs.map { ("\($0.input.transactionId)#\($0.input.index)", $0.output) },
+        let outputs = Dictionary(
+            resolvedInputs.map { (InputReference($0.input), $0.output) },
             uniquingKeysWith: { first, _ in first }
         )
-        for input in body.inputs.asArray {
-            let key = "\(input.transactionId)#\(input.index)"
-            guard let output = resolvedMap[key],
-                  case .scriptHash(let sh)? = output.address.paymentPart
-            else { continue }
-            hashes.insert(sh.payload.toHex)
-        }
-
-        // Minting policies are script hashes by definition.
-        if let mint = body.mint {
-            for policyId in mint.data.keys {
-                hashes.insert(policyId.payload.toHex)
-            }
-        }
-
-        // Withdrawals from script-controlled reward accounts. A reward address
-        // is a 1-byte header followed by the credential; the header's low bit
-        // of the type nibble is set when that credential is a script.
-        if let withdrawals = body.withdrawals {
-            for rewardAccount in withdrawals.data.keys {
-                guard let header = rewardAccount.first, (header & 0x10) != 0 else { continue }
-                hashes.insert(rewardAccount.dropFirst().toHex)
-            }
-        }
-
-        // Script stake credentials in certificates.
-        if let certificates = body.certificates {
-            for cert in certificates.asList {
-                guard let credential = certificateStakeCredential(cert) else { continue }
-                if case .scriptHash(let sh) = credential.credential {
-                    hashes.insert(sh.payload.toHex)
-                }
-            }
-        }
-
-        // Script voters (constitutional committee hot script / DRep script).
-        if let votingProcedures = body.votingProcedures {
-            for voter in votingProcedures.voters {
-                switch voter.credential {
-                case .constitutionalCommitteeHotScriptHash(let sh), .drepScriptHash(let sh):
-                    hashes.insert(sh.payload.toHex)
-                default:
-                    break
-                }
-            }
-        }
-
-        return hashes
-    }
-
-    private static func certificateStakeCredential(_ cert: Certificate) -> StakeCredential? {
-        switch cert {
-        case .stakeRegistration(let c):           return c.stakeCredential
-        case .stakeDeregistration(let c):         return c.stakeCredential
-        case .stakeDelegation(let c):             return c.stakeCredential
-        case .register(let c):                    return c.stakeCredential
-        case .unregister(let c):                  return c.stakeCredential
-        case .voteDelegate(let c):                return c.stakeCredential
-        case .stakeVoteDelegate(let c):           return c.stakeCredential
-        case .stakeRegisterDelegate(let c):       return c.stakeCredential
-        case .voteRegisterDelegate(let c):        return c.stakeCredential
-        case .stakeVoteRegisterDelegate(let c):   return c.stakeCredential
-        default:                                  return nil
-        }
+        return Set(
+            ScriptPurpose.all(in: transaction.transactionBody) { outputs[InputReference($0)] }.map(\.scriptHash))
     }
 }

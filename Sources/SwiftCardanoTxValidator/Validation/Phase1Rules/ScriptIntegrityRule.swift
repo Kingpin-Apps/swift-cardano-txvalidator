@@ -16,6 +16,8 @@ import SwiftCardanoCore
 /// When a spending input cannot be resolved — which is the normal state of a
 /// transaction whose inputs have already been spent — its script hash is
 /// unknown, and a reference script that satisfies it cannot be matched to it.
+/// The same goes for a reference input that may hold a script which is needed
+/// and was found nowhere else.
 /// The recomputed hash is then meaningless, so this rule does not report a
 /// mismatch from it. It retries counting every Plutus reference script the
 /// transaction carries, and if that agrees with the declared hash the
@@ -70,9 +72,7 @@ public struct ScriptIntegrityRule: ValidationRule {
         // Utils.scriptDataHash performs the Blake2b-256 hash over
         // (redeemers || datums || languageViews), taking the redeemers and
         // datums as written in the transaction.
-        // If it throws (e.g. Blake2b not yet available), we fall back to a warning.
         do {
-            
             let computedHashData = try Utils.scriptDataHash(
                 witnessSet: witnesses,
                 protocolParams: protocolParams,
@@ -85,10 +85,11 @@ public struct ScriptIntegrityRule: ValidationRule {
 
             if computedHashHex == declaredHashHex { return [] }
 
-            let unresolved = Utils.unresolvedSpendingInputs(
-                transaction: transaction,
-                resolvedInputs: context.resolvedInputs
-            )
+            // An unresolved reference input matters only when a script that is
+            // needed was not found: it may be there, in any language.
+            let scripts = try TransactionScripts(transaction, context: context)
+            let unresolved = scripts.unresolvedSpendingInputs
+                + (scripts.missing.isEmpty ? [] : scripts.unresolvedReferenceInputs)
 
             // Everything the hash depends on was known, so a mismatch is real.
             guard !unresolved.isEmpty else {
@@ -119,7 +120,7 @@ public struct ScriptIntegrityRule: ValidationRule {
             return [ValidationError(
                 kind: .cannotCheckScriptDataHash,
                 fieldPath: "transaction_body.script_data_hash",
-                message: "script_data_hash could not be verified: \(unresolved.count) spending "
+                message: "script_data_hash could not be verified: \(unresolved.count) "
                     + "input(s) could not be resolved (\(names)), so the Plutus versions this "
                     + "transaction uses are unknown and the language views may be incomplete. "
                     + "declared=\(declaredHashHex), computed=\(computedHashHex).",
@@ -129,7 +130,5 @@ public struct ScriptIntegrityRule: ValidationRule {
                 isWarning: true
             )]
         }
-
-        return []
     }
 }

@@ -13,15 +13,16 @@ public struct NecessaryData: Sendable, Codable {
     /// Fetch these from the ledger before validation.
     public let inputs: [TransactionInputRef]
 
-    /// Reward account addresses involved via withdrawals or certificate stake credentials.
-    /// Fetch stake balances and DRep delegation state for each.
+    /// Reward addresses, in bech32, of the accounts the transaction withdraws from, names in
+    /// certificates, returns proposal deposits to or pays from the treasury, each once.
+    /// Fetch registration, deposit, balance and DRep delegation for each.
     public let rewardAccounts: [String]
 
-    /// Pool key hashes referenced by delegation or registration certificates.
+    /// Pool key hashes (hex) named in certificates or voting.
     /// Fetch pool registration state for each.
     public let stakePools: [String]
 
-    /// DRep identifiers referenced by vote-delegation certificates.
+    /// DRep ids, in bech32, of the DReps named in certificates or voting.
     /// Fetch DRep registration state for each.
     public let dReps: [String]
 
@@ -30,7 +31,8 @@ public struct NecessaryData: Sendable, Codable {
     public let govActionIds: [GovActionIdRef]
 
     /// Governance action types for which the last enacted action must be fetched.
-    /// Populate `ValidationContext.lastEnactedGovAction` with one entry per type.
+    /// Populate `ValidationContext.lastEnactedGovAction` with one entry per type. No confidence and
+    /// committee update share one: the last enacted of either.
     public let lastEnactedGovActionTypes: [GovActionType]
 
     public init(
@@ -57,7 +59,7 @@ public struct NecessaryData: Sendable, Codable {
     /// Fetch committee member state for each.
     public let committeeMembersCold: [String]
 
-    /// Committee hot credentials referenced by `authCommitteeHot` certs.
+    /// Committee hot credentials authorized by `authCommitteeHot` certs or voting.
     /// Fetch committee member state for each.
     public let committeeMembersHot: [String]
 }
@@ -98,227 +100,43 @@ extension NecessaryData {
     /// Build `NecessaryData` by inspecting the transaction body.
     ///
     /// No chain state is required; the data is derived purely from the tx structure.
-    static func from(_ transaction: Transaction) -> NecessaryData {
+    ///
+    /// - Parameter network: The network of the stake addresses that certificates
+    ///   name by credential alone. Without one it is read off the transaction.
+    static func from(_ transaction: Transaction, network: NetworkId? = nil) -> NecessaryData {
         let body = transaction.transactionBody
+        let subjects = TransactionSubjects(body, network: network ?? TransactionSubjects.network(of: body))
 
-        // ── UTxO inputs ──────────────────────────────────────────────────────────
-        var inputSet: [TransactionInputRef] = []
-        var seen = Set<String>()
-
-        func addInput(_ txInput: TransactionInput) {
-            let key = "\(txInput.transactionId)#\(txInput.index)"
-            guard seen.insert(key).inserted else { return }
-            inputSet.append(TransactionInputRef(
-                transactionId: "\(txInput.transactionId)",
-                index: txInput.index
-            ))
+        func unique<T: Hashable>(_ values: [T]) -> [T] {
+            var seen = Set<T>()
+            return values.filter { seen.insert($0).inserted }
+        }
+        func reference(_ id: GovActionID) -> GovActionIdRef {
+            GovActionIdRef(transactionId: id.transactionID.payload.toHex, govActionIndex: id.govActionIndex)
         }
 
-        for inp in body.inputs.asArray         { addInput(inp) }
-        if let coll = body.collateral          { for inp in coll.asList { addInput(inp) } }
-        if let refs = body.referenceInputs     { for inp in refs.asList { addInput(inp) } }
-
-        // ── Reward accounts ──────────────────────────────────────────────────────
-        var rewardAccounts: [String] = []
-        var rewardAccountSeen = Set<String>()
-
-        func addRewardAccount(_ s: String) {
-            guard rewardAccountSeen.insert(s).inserted else { return }
-            rewardAccounts.append(s)
-        }
-
-        // From withdrawals
-        if let withdrawals = body.withdrawals {
-            for rewardAccount in withdrawals.data.keys {
-                addRewardAccount("\(rewardAccount)")
-            }
-        }
-
-        // From certificates (stake credentials)
-        if let certs = body.certificates {
-            for cert in certs.asList {
-                if let cred = stakeCredential(from: cert) {
-                    addRewardAccount("\(cred)")
-                }
-            }
-        }
-
-        // ── Stake pools ──────────────────────────────────────────────────────────
-        var stakePools: [String] = []
-        var stakePoolSeen = Set<String>()
-
-        func addPool(_ s: String) {
-            guard stakePoolSeen.insert(s).inserted else { return }
-            stakePools.append(s)
-        }
-
-        if let certs = body.certificates {
-            for cert in certs.asList {
-                if let pool = poolKeyHash(from: cert) {
-                    addPool("\(pool)")
-                }
-            }
-        }
-
-        // ── DReps ────────────────────────────────────────────────────────────────
-        var dReps: [String] = []
-        var dRepSeen = Set<String>()
-
-        func addDRep(_ s: String) {
-            guard dRepSeen.insert(s).inserted else { return }
-            dReps.append(s)
-        }
-
-        if let certs = body.certificates {
-            for cert in certs.asList {
-                if let drep = dRepId(from: cert) {
-                    addDRep(drep)
-                }
-            }
-        }
-
-        // ── Governance action IDs ────────────────────────────────────────────────
-        var govActionIds: [GovActionIdRef] = []
-        var govActionSeen = Set<String>()
-
-        func addGovActionId(_ govActionId: GovActionID) {
-            let key = "\(govActionId.transactionID)#\(govActionId.govActionIndex)"
-            guard govActionSeen.insert(key).inserted else { return }
-            govActionIds.append(GovActionIdRef(
-                transactionId: "\(govActionId.transactionID)",
-                govActionIndex: govActionId.govActionIndex
-            ))
-        }
-
-        if let votingProcedures = body.votingProcedures {
-            for (_, govActionId, _) in votingProcedures.allVotes {
-                addGovActionId(govActionId)
-            }
-        }
-
-        // Extract previous action IDs referenced by proposals
-        if let proposals = body.proposalProcedures {
-            for proposal in proposals.elementsOrdered {
-                switch proposal.govAction {
-                case .parameterChangeAction(let a):
-                    if let id = a.id { addGovActionId(id) }
-                case .hardForkInitiationAction(let a):
-                    if let id = a.id { addGovActionId(id) }
-                case .noConfidence(let a):
-                    if let id = a.id { addGovActionId(id) }
-                case .updateCommittee(let a):
-                    if let id = a.id { addGovActionId(id) }
-                case .newConstitution(let a):
-                    if let id = a.id { addGovActionId(id) }
-                case .treasuryWithdrawalsAction, .infoAction:
-                    break
-                }
-            }
-        }
-
-        // ── Last enacted gov action types ────────────────────────────────────────
-        var lastEnactedGovActionTypes: [GovActionType] = []
-        var lastEnactedSeen = Set<GovActionType>()
-
-        if let proposals = body.proposalProcedures {
-            for proposal in proposals.elementsOrdered {
-                let actionType: GovActionType
-                switch proposal.govAction {
-                case .parameterChangeAction:   actionType = .parameterChange
-                case .hardForkInitiationAction: actionType = .hardForkInitiation
-                case .treasuryWithdrawalsAction: actionType = .treasuryWithdrawals
-                case .noConfidence:            actionType = .noConfidence
-                case .updateCommittee:         actionType = .updateCommittee
-                case .newConstitution:         actionType = .newConstitution
-                case .infoAction:              actionType = .info
-                }
-                if lastEnactedSeen.insert(actionType).inserted {
-                    lastEnactedGovActionTypes.append(actionType)
-                }
-            }
-        }
-
-        // ── Committee members ──────────────────────────────────────────────────
-        var committeeMembersCold: [String] = []
-        var committeeMembersHot: [String] = []
-        var committeeColdSeen = Set<String>()
-        var committeeHotSeen = Set<String>()
-
-        if let certs = body.certificates {
-            for cert in certs.asList {
-                switch cert {
-                case .authCommitteeHot(let c):
-                    let coldStr = "\(c.committeeColdCredential)"
-                    let hotStr = "\(c.committeeHotCredential)"
-                    if committeeColdSeen.insert(coldStr).inserted {
-                        committeeMembersCold.append(coldStr)
-                    }
-                    if committeeHotSeen.insert(hotStr).inserted {
-                        committeeMembersHot.append(hotStr)
-                    }
-                case .resignCommitteeCold(let c):
-                    let coldStr = "\(c.committeeColdCredential)"
-                    if committeeColdSeen.insert(coldStr).inserted {
-                        committeeMembersCold.append(coldStr)
-                    }
-                default:
-                    break
-                }
-            }
-        }
+        let inputs = body.inputs.asArray + (body.collateral?.asList ?? []) + (body.referenceInputs?.asList ?? [])
+        let hotCredentials = (body.certificates?.asList ?? []).compactMap { certificate -> CommitteeHotCredential? in
+            if case .authCommitteeHot(let c) = certificate { return c.committeeHotCredential }
+            return nil
+        } + subjects.committeeHotVoters
 
         return NecessaryData(
-            inputs: inputSet,
-            rewardAccounts: rewardAccounts,
-            stakePools: stakePools,
-            dReps: dReps,
-            govActionIds: govActionIds,
-            lastEnactedGovActionTypes: lastEnactedGovActionTypes,
-            committeeMembersCold: committeeMembersCold,
-            committeeMembersHot: committeeMembersHot
+            inputs: unique(inputs.map {
+                TransactionInputRef(transactionId: $0.transactionId.payload.toHex, index: $0.index)
+            }),
+            rewardAccounts: subjects.accounts.map {
+                (try? Address(from: .bytes($0)).toBech32()) ?? $0.toHex
+            },
+            stakePools: subjects.pools.map(\.payload.toHex),
+            dReps: subjects.dreps.map {
+                (try? DRep(credential: DRepType(from: $0)).id()) ?? RegistrationKey.of($0)
+            },
+            govActionIds: unique((subjects.votedActions + subjects.previousActions).map(reference)),
+            lastEnactedGovActionTypes: unique(
+                (body.proposalProcedures?.elementsOrdered ?? []).map(\.govAction.type)),
+            committeeMembersCold: subjects.committeeCold.map { "\($0)" },
+            committeeMembersHot: unique(hotCredentials.map { "\($0)" })
         )
-    }
-
-    // MARK: - Certificate field extractors
-
-    private static func stakeCredential(from cert: Certificate) -> StakeCredential? {
-        switch cert {
-        case .stakeRegistration(let c):              return c.stakeCredential
-        case .stakeDeregistration(let c):            return c.stakeCredential
-        case .stakeDelegation(let c):                return c.stakeCredential
-        case .register(let c):                       return c.stakeCredential
-        case .unregister(let c):                     return c.stakeCredential
-        case .voteDelegate(let c):                   return c.stakeCredential
-        case .stakeVoteDelegate(let c):              return c.stakeCredential
-        case .stakeRegisterDelegate(let c):          return c.stakeCredential
-        case .voteRegisterDelegate(let c):           return c.stakeCredential
-        case .stakeVoteRegisterDelegate(let c):      return c.stakeCredential
-        default:                                     return nil
-        }
-    }
-
-    private static func poolKeyHash(from cert: Certificate) -> PoolKeyHash? {
-        switch cert {
-        case .stakeDelegation(let c):                return c.poolKeyHash
-        case .stakeVoteDelegate(let c):              return c.poolKeyHash
-        case .stakeRegisterDelegate(let c):          return c.poolKeyHash
-        case .stakeVoteRegisterDelegate(let c):      return c.poolKeyHash
-        case .poolRegistration(let c):               return c.poolParams.poolOperator
-        case .poolRetirement(let c):                 return c.poolKeyHash
-        default:                                     return nil
-        }
-    }
-
-    private static func dRepId(from cert: Certificate) -> String? {
-        switch cert {
-        case .voteDelegate(let c):                   return "\(c.drep)"
-        case .stakeVoteDelegate(let c):              return "\(c.drep)"
-        case .voteRegisterDelegate(let c):           return "\(c.drep)"
-        case .stakeVoteRegisterDelegate(let c):      return "\(c.drep)"
-        case .registerDRep(let c):                   return "\(c.drepCredential)"
-        case .unRegisterDRep(let c):                 return "\(c.drepCredential)"
-        case .updateDRep(let c):                     return "\(c.drepCredential)"
-        default:                                     return nil
-        }
     }
 }

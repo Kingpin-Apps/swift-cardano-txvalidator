@@ -180,7 +180,7 @@ struct LedgerArithmeticTests {
             transaction: Transaction(transactionBody: body, transactionWitnessSet: TransactionWitnessSet()),
             context: context, protocolParams: params)
         #expect(!issues.contains { $0.kind == .valueNotConserved })
-        #expect(issues.contains { $0.kind == .cannotCheckStakeDeregistrationRefund && $0.isWarning })
+        #expect(issues.contains { $0.kind == .changedDepositRefund && $0.isWarning })
 
         // A Conway deregistration stating the wrong refund is found the same way.
         let unregister = TransactionBody(
@@ -191,7 +191,7 @@ struct LedgerArithmeticTests {
         let mismatch = try BalanceRule().validate(
             transaction: Transaction(transactionBody: unregister, transactionWitnessSet: TransactionWitnessSet()),
             context: context, protocolParams: params)
-        #expect(mismatch.contains { $0.kind == .depositMismatch && $0.message.contains("original deposit 1000000") })
+        #expect(mismatch.contains { $0.kind == .depositMismatch && $0.message.contains("the 1000000 lovelace deposit that was paid") })
     }
 
     @Test("A pool registered twice in one transaction takes its deposit once")

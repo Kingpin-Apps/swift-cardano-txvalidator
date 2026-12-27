@@ -14,14 +14,13 @@ public struct ExUnitsView: Sendable, Codable, Equatable {
 }
 
 /// Per-redeemer outcome from Phase-2 Plutus script evaluation.
-/// 
-/// SwiftCardanoUPLC's `PhaseTwoResult` exposes.
 public struct RedeemerEvalResult: Sendable, Codable, Equatable {
 
     /// Index of the redeemer within the transaction witness set.
     public let index: Int
 
-    /// `true` if the script passed; `false` if it failed.
+    /// `true` if the script passed within the units it declares; `false` if it
+    /// failed or was not run: see ``notEvaluatedReason``.
     public let passed: Bool
 
     /// Execution-unit budget remaining after this script ran — up to the
@@ -35,7 +34,8 @@ public struct RedeemerEvalResult: Sendable, Codable, Equatable {
     /// Execution units the transaction declares for this redeemer.
     public let declaredBudget: ExUnitsView?
 
-    /// Script trace / debug logs emitted during evaluation.
+    /// Script trace / debug logs emitted during evaluation. Long ones are cut,
+    /// with a note of how much was left out.
     public let logs: [String]
 
     /// Human-readable error from the CEK machine, if the script failed.
@@ -43,10 +43,13 @@ public struct RedeemerEvalResult: Sendable, Codable, Equatable {
 
     /// Whether ``remainingBudget`` came from a real cost model.
     ///
-    /// The evaluator currently runs on a placeholder cost model, so this is
-    /// `false` and the budget figures carry no meaning. They are reported as
-    /// unmeasured rather than shown as execution units.
+    /// `false` when the protocol parameters have no cost model for the script's
+    /// language, or it never ran. The budget figures then carry no meaning.
     public let budgetMeasured: Bool
+
+    /// Why the script was not run, when that says nothing about the script:
+    /// an input or the chain's slot times could not be looked up.
+    public let notEvaluatedReason: String?
 
     /// Whether the script consumed more than the transaction declares for it.
     public var exceedsDeclared: Bool {
@@ -62,7 +65,8 @@ public struct RedeemerEvalResult: Sendable, Codable, Equatable {
         error: String?,
         budgetMeasured: Bool = false,
         consumedBudget: ExUnitsView? = nil,
-        declaredBudget: ExUnitsView? = nil
+        declaredBudget: ExUnitsView? = nil,
+        notEvaluatedReason: String? = nil
     ) {
         self.index = index
         self.passed = passed
@@ -72,5 +76,6 @@ public struct RedeemerEvalResult: Sendable, Codable, Equatable {
         self.logs = logs
         self.error = error
         self.budgetMeasured = budgetMeasured
+        self.notEvaluatedReason = notEvaluatedReason
     }
 }

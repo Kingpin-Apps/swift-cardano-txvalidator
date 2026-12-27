@@ -36,8 +36,8 @@ public struct ValidationError: Sendable, Codable, Equatable {
         case maximumTransactionSizeExceeded
         case executionUnitsTooLarge
         case referenceInputOverlapsWithInput
-        case badInput  // input UTxO not found in resolved set
-        case inputAlreadySpent  // warning: input UTxO found on-chain but already spent
+        case badInput  // input UTxO not in the UTxO set, or listed twice
+        case inputAlreadySpent  // input UTxO found on-chain but already spent
         case inputsNotSorted  // warning
         // Phase-2 errors
         case plutusScriptFailed
@@ -48,8 +48,8 @@ public struct ValidationError: Sendable, Codable, Equatable {
         case executionBudgetExceeded
         case excessiveExecutionUnits  // warning: declared >> calculated
         // Witness errors
-        case extraneousScript  // warning: script in witness set not required
-        case extraneousDatum  // warning: datum in witness set not referenced
+        case extraneousScript  // script in witness set not required
+        case extraneousDatum  // datum in witness set not referenced
         case nativeScriptFailed  // timelock or multisig evaluation failed
         case depositMismatch  // cert/proposal deposit ≠ protocol param
         // Balance — withdrawal / treasury errors (Batch 6)
@@ -59,7 +59,7 @@ public struct ValidationError: Sendable, Codable, Equatable {
         case rewardAccountNotExisting
         // Balance — refund warnings (Batch 6)
         /// warning: the transaction's script_data_hash could not be recomputed
-        /// faithfully, because an unresolved spending input leaves the set of
+        /// faithfully, because an unresolved input leaves the set of
         /// Plutus languages in play unknown. Distinct from
         /// ``scriptDataHashMismatch``, which asserts the hash is wrong.
         case cannotCheckScriptDataHash  // warning
@@ -70,6 +70,9 @@ public struct ValidationError: Sendable, Codable, Equatable {
         case cannotCheckUnusedWitnesses  // warning
         case cannotCheckStakeDeregistrationRefund  // warning
         case cannotCheckDRepDeregistrationRefund  // warning
+        /// warning: a deregistration that states no refund gets back the deposit
+        /// that was paid, which is not today's.
+        case changedDepositRefund  // warning
         /// warning: value conservation was not checked, because a spending
         /// input could not be resolved (reported as ``badInput``).
         case cannotCheckBalance  // warning
@@ -92,11 +95,11 @@ public struct ValidationError: Sendable, Codable, Equatable {
         case committeeHasPreviouslyResigned
         // Registration warnings (Batch 6)
         case poolAlreadyRegistered  // warning
-        case drepAlreadyRegistered  // warning
+        case drepAlreadyRegistered
         case committeeAlreadyAuthorized  // warning
-        case drepNotRegistered  // warning
-        case duplicateRegistrationInTx  // warning
-        case duplicateCommitteeColdResignationInTx  // warning
+        case drepNotRegistered  // warning at protocol version 9 for a delegation
+        case duplicateRegistrationInTx  // warning for a pool
+        case duplicateCommitteeColdResignationInTx
         case duplicateCommitteeHotRegistrationInTx  // warning
         // Governance proposal errors (Batch 7)
         case govActionsDoNotExist
@@ -116,7 +119,41 @@ public struct ValidationError: Sendable, Codable, Equatable {
         case votingOnExpiredGovAction
         case voterDoesNotExist
         // Byron / bootstrap witness errors (Batch 8)
-        case missingBootstrapWitness  // Byron-addressed spending input has no matching bootstrap witness
+        case missingBootstrapWitness  // Byron-addressed input has no matching bootstrap witness
+        // Shapes the ledger refuses
+        /// A withdrawal names something that is not a reward account.
+        case malformedRewardAccount
+        /// A Plutus script in the witness set or in an output does not decode,
+        /// or uses what its language does not have at this protocol version.
+        case malformedScript
+        /// An output's Byron address has attributes of more than 64 bytes.
+        case byronAddressAttributesTooBig
+        /// The hash of a pool's metadata is longer than 32 bytes.
+        case poolMetadataHashTooBig
+        /// Another pool uses the VRF key of a pool registration (protocol
+        /// version 11 on).
+        case vrfKeyAlreadyRegistered
+        /// The transaction does not decode by the rules of the era it is
+        /// validated under.
+        case undecodableInEra
+        /// The transaction's `isValid` flag is not what running its scripts
+        /// gives.
+        case validityFlagMismatch
+        // Governance in the bootstrap phase and by elected members
+        /// The Conway bootstrap phase (protocol version 9) has no such proposal.
+        case disallowedProposal
+        /// The hot key of a committee voter is not of an elected member
+        /// (protocol version 11 on).
+        case unelectedCommitteeVoter
+        // Checks that were not made, for want of chain data
+        case cannotCheckWithdrawal  // warning
+        case cannotCheckCertificate  // warning
+        case cannotCheckProposal  // warning
+        case cannotCheckVote  // warning
+        case cannotCheckValidityFlag  // warning
+        /// A script was not run, for want of chain data or because the
+        /// transaction is too large. Not a warning, as nothing says it passes.
+        case scriptsNotEvaluated
         // Parse errors
         case malformedCBOR
         // Generic fallback
@@ -177,6 +214,7 @@ public struct ValidationError: Sendable, Codable, Equatable {
                 return "Cannot Check Stake Deregistration Refund"
             case .cannotCheckDRepDeregistrationRefund:
                 return "Cannot Check DRep Deregistration Refund"
+            case .changedDepositRefund: return "Changed Deposit Refund"
             case .cannotCheckBalance: return "Balance Not Checked"
             case .cannotCheckCollateral: return "Collateral Not Checked"
             case .chainLookupFailed: return "Chain Lookup Failed"
@@ -217,6 +255,21 @@ public struct ValidationError: Sendable, Codable, Equatable {
             case .votingOnExpiredGovAction: return "Voting On Expired Gov Action"
             case .voterDoesNotExist: return "Voter Does Not Exist"
             case .missingBootstrapWitness: return "Missing Bootstrap Witness"
+            case .malformedRewardAccount: return "Malformed Reward Account"
+            case .malformedScript: return "Malformed Script"
+            case .byronAddressAttributesTooBig: return "Byron Address Attributes Too Big"
+            case .poolMetadataHashTooBig: return "Pool Metadata Hash Too Big"
+            case .vrfKeyAlreadyRegistered: return "VRF Key Already Registered"
+            case .undecodableInEra: return "Undecodable In Era"
+            case .validityFlagMismatch: return "Validity Flag Mismatch"
+            case .disallowedProposal: return "Disallowed Proposal"
+            case .unelectedCommitteeVoter: return "Unelected Committee Voter"
+            case .cannotCheckWithdrawal: return "Withdrawal Not Checked"
+            case .cannotCheckCertificate: return "Certificate Not Checked"
+            case .cannotCheckProposal: return "Proposal Not Checked"
+            case .cannotCheckVote: return "Vote Not Checked"
+            case .cannotCheckValidityFlag: return "Validity Flag Not Checked"
+            case .scriptsNotEvaluated: return "Scripts Not Evaluated"
             case .malformedCBOR: return "Malformed CBOR"
             case .unknown: return "Unknown"
             }
@@ -254,5 +307,28 @@ public struct ValidationError: Sendable, Codable, Equatable {
         self.message = message
         self.hint = hint
         self.isWarning = isWarning
+    }
+}
+
+extension ValidationError {
+    /// Whether this says that a check was not made, rather than what one found.
+    ///
+    /// Such an issue is a warning, but not advice: the transaction may still be
+    /// one the ledger refuses. See ``ValidationResult/isComplete``.
+    public var isUnfinishedCheck: Bool {
+        switch kind {
+        case .cannotCheckScriptDataHash, .cannotCheckUnusedWitnesses, .cannotCheckStakeDeregistrationRefund,
+            .cannotCheckDRepDeregistrationRefund, .cannotCheckBalance, .cannotCheckCollateral, .chainLookupFailed,
+            .cannotCheckWithdrawal, .cannotCheckCertificate, .cannotCheckProposal, .cannotCheckVote,
+            .cannotCheckValidityFlag, .scriptsNotEvaluated:
+            return true
+        // As warnings these say that the script may be on an unresolved input.
+        case .missingScript, .missingRedeemer:
+            return isWarning
+        case .unknown:
+            return isWarning
+        default:
+            return false
+        }
     }
 }

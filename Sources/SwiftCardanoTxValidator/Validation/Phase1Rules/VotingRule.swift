@@ -4,11 +4,14 @@ import SwiftCardanoCore
 /// Validates Conway-era voting procedures.
 ///
 /// For each vote cast in `transaction_body.voting_procedures`, checks:
-/// - The voter (CC hot key, DRep, or SPO) exists in chain state
-/// - The governance action being voted on exists and is still active
-/// - The voter type is permitted to vote on the given action type (CIP-1694 matrix)
+/// - The voter (committee hot key, DRep, or stake pool) is known to the ledger once the
+///   transaction's own certificates have been applied
+/// - From protocol version 11, a committee voter is an elected member
+/// - The governance action being voted on exists and can still be voted on
+/// - The voter's role may vote on that type of action
 ///
-/// All checks are skipped gracefully when the relevant context arrays are empty.
+/// A check whose chain state the context does not hold is skipped, or reported as not
+/// made when the context holds part of it.
 public struct VotingRule: ValidationRule {
     public let name = "voting"
 
@@ -19,215 +22,139 @@ public struct VotingRule: ValidationRule {
         context: ValidationContext,
         protocolParams: ProtocolParameters
     ) throws -> [ValidationError] {
+        guard (context.era ?? .conway) >= .conway,
+            let votes = transaction.transactionBody.votingProcedures?.allVotes
+        else { return [] }
 
-        let era = context.era ?? .conway
-        guard era >= .conway else { return [] }
-
-        guard let votingProcedures = transaction.transactionBody.votingProcedures else {
-            return []
-        }
-
+        let state = CertificateState.after(
+            transaction.transactionBody, context: context, protocolParams: protocolParams)
         var issues: [ValidationError] = []
 
-        for (voter, govActionId, _) in votingProcedures.allVotes {
-            let txIdStr = "\(govActionId.transactionID)"
-            let actionIdx = govActionId.govActionIndex
-            let fieldPath = "transaction_body.voting_procedures[\(txIdStr)#\(actionIdx)]"
-
-            // 1. Voter must exist in chain state
-            checkVoterExists(voter, fieldPath: fieldPath, context: context, issues: &issues)
-
-            // 2. Governance action must exist and be active
-            var actionType: GovActionType? = nil
-            if !context.govActionContexts.isEmpty {
-                if let govAction = context.findGovActionContext(
-                    transactionId: txIdStr,
-                    govActionIndex: actionIdx
-                ) {
-                    if !govAction.isActive {
-                        issues.append(ValidationError(
-                            kind: .votingOnExpiredGovAction,
-                            fieldPath: fieldPath,
-                            message: "Governance action \(txIdStr)#\(actionIdx) is no longer "
-                                + "active (expired or already enacted)."
-                        ))
-                    }
-                    actionType = govAction.actionType
-                } else {
-                    issues.append(ValidationError(
-                        kind: .govActionsDoNotExist,
-                        fieldPath: fieldPath,
-                        message: "Governance action \(txIdStr)#\(actionIdx) does not exist "
-                            + "in the ledger state."
-                    ))
-                }
+        for (voter, action, _) in votes {
+            let id = RegistrationKey.of(action)
+            func report(_ kind: ValidationError.Kind, _ message: String, isWarning: Bool = false) {
+                issues.append(ValidationError(
+                    kind: kind, fieldPath: "transaction_body.voting_procedures[\(id)]", message: message,
+                    isWarning: isWarning))
             }
 
-            // 3. Voter type must be permitted to vote on this action type
-            if let actionType {
-                checkVoterAllowed(
-                    voter, actionType: actionType, fieldPath: fieldPath, issues: &issues
-                )
+            checkVoter(voter, state: state, context: context, protocolParams: protocolParams, report: report)
+
+            guard let known = context.findGovActionContext(
+                transactionId: action.transactionID.payload.toHex, govActionIndex: action.govActionIndex)
+            else {
+                // ChainLookupRule reports a failed lookup.
+                if !context.isUnavailable(.govAction, id), !context.govActionContexts.isEmpty {
+                    report(.govActionsDoNotExist, "Governance action \(id) does not exist in the ledger state.")
+                }
+                continue
+            }
+            if !known.isActive {
+                report(
+                    .votingOnExpiredGovAction,
+                    "Governance action \(id) can no longer be voted on (expired, dropped or enacted).")
+            }
+            guard let type = known.actionType else { continue }
+            let role = DetailViews.voterRole(voter)
+            switch mayVote(
+                voter, on: type, changesSecurityParameters: known.changesSecurityParameters,
+                isBootstrapPhase: protocolParams.isBootstrapPhase)
+            {
+            case true?: break
+            case false?:
+                let phase = protocolParams.isBootstrapPhase ? " in the Conway bootstrap phase" : ""
+                report(
+                    .disallowedVoter,
+                    "A \(role.role) voter (\(role.credential)) is not permitted to vote on \(type) actions\(phase) (CIP-1694).")
+            case nil:
+                report(
+                    .cannotCheckVote,
+                    "Whether stake pools may vote on \(id) was not checked: which parameters it changes is not known. "
+                        + "They may only when it changes a security parameter.",
+                    isWarning: true)
             }
         }
-
         return issues
     }
-}
 
-// MARK: - Voter existence checks
+    // MARK: - Voters
 
-private extension VotingRule {
-
-    func checkVoterExists(
-        _ voter: Voter,
-        fieldPath: String,
-        context: ValidationContext,
-        issues: inout [ValidationError]
+    private func checkVoter(
+        _ voter: Voter, state: CertificateState, context: ValidationContext, protocolParams: ProtocolParameters,
+        report: (ValidationError.Kind, String, Bool) -> Void
     ) {
+        let (role, credential) = DetailViews.voterRole(voter)
+        let status: CertificateState.Status
+        let subject: ValidationContext.Subject
+        let what: String
         switch voter.credential {
-        case .constitutionalCommitteeHotKeyhash(let hash):
-            checkCCHotExists(credStr: "\(hash)", fieldPath: fieldPath, context: context, issues: &issues)
-
-        case .constitutionalCommitteeHotScriptHash(let hash):
-            checkCCHotExists(credStr: "\(hash)", fieldPath: fieldPath, context: context, issues: &issues)
-
-        case .drepKeyhash(let hash):
-            checkDRepExists(drepIdStr: "\(hash)", fieldPath: fieldPath, context: context, issues: &issues)
-
-        case .drepScriptHash(let hash):
-            checkDRepExists(drepIdStr: "\(hash)", fieldPath: fieldPath, context: context, issues: &issues)
-
-        case .stakePoolKeyhash(let hash):
-            guard !context.poolContexts.isEmpty else { return }
-            let poolIdStr = "\(hash)"
-            if let poolCtx = context.findPoolContext(poolId: poolIdStr) {
-                if !poolCtx.isRegistered {
-                    issues.append(ValidationError(
-                        kind: .voterDoesNotExist,
-                        fieldPath: fieldPath,
-                        message: "Stake pool \(poolIdStr) is not registered."
-                    ))
-                }
-            } else {
-                issues.append(ValidationError(
-                    kind: .voterDoesNotExist,
-                    fieldPath: fieldPath,
-                    message: "Stake pool \(poolIdStr) does not exist in the ledger state."
-                ))
-            }
+        case .constitutionalCommitteeHotKeyhash, .constitutionalCommitteeHotScriptHash:
+            (status, subject, what) = (state.committeeHot(credential), .committeeHot, "Constitutional committee hot credential")
+        case .drepKeyhash, .drepScriptHash:
+            (status, subject, what) = (state.drep(credential), .drep, "DRep")
+        case .stakePoolKeyhash:
+            (status, subject, what) = (state.pool(credential), .pool, "Stake pool")
         }
-    }
 
-    func checkCCHotExists(
-        credStr: String,
-        fieldPath: String,
-        context: ValidationContext,
-        issues: inout [ValidationError]
-    ) {
-        guard !context.currentCommitteeMembers.isEmpty else { return }
-        if context.findCurrentCommitteeMemberByHot(hotCredential: credStr) == nil {
-            issues.append(ValidationError(
-                kind: .voterDoesNotExist,
-                fieldPath: fieldPath,
-                message: "Constitutional committee hot credential \(credStr) is not "
-                    + "a known active committee member."
-            ))
-        }
-    }
-
-    func checkDRepExists(
-        drepIdStr: String,
-        fieldPath: String,
-        context: ValidationContext,
-        issues: inout [ValidationError]
-    ) {
-        guard !context.drepContexts.isEmpty else { return }
-        if let drepCtx = context.findDRepContext(drepId: drepIdStr) {
-            if !drepCtx.isRegistered {
-                issues.append(ValidationError(
-                    kind: .voterDoesNotExist,
-                    fieldPath: fieldPath,
-                    message: "DRep \(drepIdStr) is not registered."
-                ))
+        switch status {
+        case .registered:
+            guard role == "committee", protocolParams.refusesUnelectedCommittee else { break }
+            switch state.isElected(hot: credential) {
+            case true?: break
+            case false?:
+                report(
+                    .unelectedCommitteeVoter,
+                    "\(what) \(credential) is authorized by someone who is not a member of the committee in force.",
+                    false)
+            case nil:
+                report(
+                    .cannotCheckVote,
+                    "Whether \(credential) is the hot credential of an elected committee member was not checked: "
+                        + "the context does not hold the committee in force.", true)
             }
-        } else {
-            issues.append(ValidationError(
-                kind: .voterDoesNotExist,
-                fieldPath: fieldPath,
-                message: "DRep \(drepIdStr) does not exist in the ledger state."
-            ))
+        case .unregistered, .absent:
+            report(.voterDoesNotExist, "\(what) \(credential) is not registered or authorized in the ledger state.", false)
+        case .unknown:
+            if context.hasRegistrations, !context.isUnavailable(subject, credential) {
+                report(
+                    .cannotCheckVote, "Whether \(role) voter \(credential) exists was not checked: "
+                        + "the context does not say.", true)
+            }
         }
     }
 
     // MARK: - CIP-1694 voting permission matrix
 
-    /// Returns whether a given voter type may vote on a given governance action type.
+    /// Whether a voter's role may vote on an action type, or `nil` when that
+    /// depends on parameters that are not known.
     ///
-    /// CIP-1694 permission matrix:
+    /// | Action type         | Committee | DRep | Stake pool |
+    /// |---------------------|-----------|------|------------|
+    /// | NoConfidence        | no        | yes  | yes        |
+    /// | UpdateCommittee     | no        | yes  | yes        |
+    /// | NewConstitution     | yes       | yes  | no         |
+    /// | HardForkInitiation  | yes       | yes  | yes        |
+    /// | ParameterChange     | yes       | yes  | only when it changes a security parameter |
+    /// | TreasuryWithdrawals | yes       | yes  | no         |
+    /// | InfoAction          | yes       | yes  | yes        |
     ///
-    /// | Action Type                 | CC  | DRep | SPO |
-    /// |-------------------------------|------|----------|--------|
-    /// | NoConfidence             |  ✗   |     ✓     |    ✓   |
-    /// | UpdateCommittee       |  ✗   |     ✓     |    ✓   |
-    /// | NewConstitution          |  ✓  |     ✓     |    ✗    |
-    /// | HardForkInitiation        |  ✓  |     ✓     |    ✓   |
-    /// | ParameterChange       |  ✓  |     ✓     |    ✗    |
-    /// | TreasuryWithdrawals   |  ✓  |     ✓     |    ✗    |
-    /// | InfoAction                     |  ✓  |     ✓     |    ✓   |
-    ///
-    /// Note: SPOs can technically vote on security-parameter changes, but distinguishing
-    /// security-group parameters requires inspecting individual fields — this is treated
-    /// the same as regular ParameterChange here (SPO not allowed).
-    func checkVoterAllowed(
-        _ voter: Voter,
-        actionType: GovActionType,
-        fieldPath: String,
-        issues: inout [ValidationError]
-    ) {
-        let allowed: Bool
-
+    /// In the bootstrap phase DReps vote on info actions only, and nobody on
+    /// anything but parameter changes, hard forks and info.
+    private func mayVote(
+        _ voter: Voter, on type: GovActionType, changesSecurityParameters: Bool?, isBootstrapPhase: Bool
+    ) -> Bool? {
+        if isBootstrapPhase, ![.parameterChange, .hardForkInitiation, .info].contains(type) { return false }
         switch voter.credential {
         case .constitutionalCommitteeHotKeyhash, .constitutionalCommitteeHotScriptHash:
-            // CC cannot vote on NoConfidence or UpdateCommittee
-            switch actionType {
-            case .noConfidence, .updateCommittee:
-                allowed = false
-            default:
-                allowed = true
-            }
-
+            return type != .noConfidence && type != .updateCommittee
         case .drepKeyhash, .drepScriptHash:
-            // DReps can vote on all action types
-            allowed = true
-
+            return !isBootstrapPhase || type == .info
         case .stakePoolKeyhash:
-            // SPOs can only vote on NoConfidence, UpdateCommittee, HardForkInitiation, InfoAction
-            switch actionType {
-            case .noConfidence, .updateCommittee, .hardForkInitiation, .info:
-                allowed = true
-            case .parameterChange, .treasuryWithdrawals, .newConstitution:
-                allowed = false
+            switch type {
+            case .noConfidence, .updateCommittee, .hardForkInitiation, .info: return true
+            case .treasuryWithdrawals, .newConstitution: return false
+            case .parameterChange: return changesSecurityParameters
             }
-        }
-
-        if !allowed {
-            issues.append(ValidationError(
-                kind: .disallowedVoter,
-                fieldPath: fieldPath,
-                message: "Voter type '\(voterTypeName(voter.credential))' is not permitted "
-                    + "to vote on \(actionType) actions (CIP-1694)."
-            ))
-        }
-    }
-
-    func voterTypeName(_ credential: VoterType) -> String {
-        switch credential {
-        case .constitutionalCommitteeHotKeyhash:   return "constitutional_committee_hot_keyhash"
-        case .constitutionalCommitteeHotScriptHash: return "constitutional_committee_hot_scripthash"
-        case .drepKeyhash:                          return "drep_keyhash"
-        case .drepScriptHash:                       return "drep_scripthash"
-        case .stakePoolKeyhash:                     return "stake_pool_keyhash"
         }
     }
 }

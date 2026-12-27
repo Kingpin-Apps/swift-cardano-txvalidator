@@ -4,8 +4,7 @@ import Logging
 
 /// Runs all Phase-1 (ledger rule) checks against a transaction.
 ///
-/// Rules are evaluated **concurrently** via `withThrowingTaskGroup`, so they
-/// must each be `Sendable` (enforced by `ValidationRule: Sendable`).
+/// Rules run one after another, and every rule runs whatever the others find.
 public struct Phase1Validator: Sendable {
 
     private let rules: [any ValidationRule]
@@ -89,6 +88,8 @@ public struct Phase1Validator: Sendable {
             ValidityIntervalRule(),
             RequiredSignersRule(),
             WitnessRule(),
+            ScriptWellFormednessRule(),
+            ValidityFlagRule(),
             SignatureRule(),
             OutputValueRule(),
             NetworkIdRule(),

@@ -77,18 +77,9 @@ public struct FeeRule: ValidationRule {
         //    references, as the ledger counts them. Other resolved UTxOs a
         //    caller passes (collateral, or chain data kept for other
         //    transactions) do not count.
-        var totalRefScriptBytes = 0
-        let era = context.era ?? .conway
-        let counted = Set(
-            transaction.transactionBody.inputs.asArray
-                + (transaction.transactionBody.referenceInputs?.asList ?? [])
-        )
-        for utxo in context.resolvedInputs where era >= .conway && counted.contains(utxo.input) {
-            if let inlineScript = utxo.output.script,
-               let scriptBytes = try? inlineScript.scriptData() {
-                totalRefScriptBytes += scriptBytes.count
-            }
-        }
+        let totalRefScriptBytes = (context.era ?? .conway) < .conway ? 0
+            : try TransactionScripts.scriptSources(of: body, in: context.resolvedInputs)
+                .reduce(0) { try $0 + ($1.output.script.map(TransactionScripts.size) ?? 0) }
         if totalRefScriptBytes > 0,
            let referenceScriptFee = LedgerFees.referenceScriptFee(bytes: totalRefScriptBytes, parameters: protocolParams) {
             minFee += referenceScriptFee
@@ -124,23 +115,5 @@ public struct FeeRule: ValidationRule {
         }
 
         return issues
-    }
-}
-
-// MARK: - ScriptType helpers
-
-private extension ScriptType {
-    /// Return the raw serialised bytes for this script (used to compute reference-script fee).
-    func scriptData() throws -> Data {
-        switch self {
-        case .nativeScript(let ns):
-            return try ns.toCBORData()
-        case .plutusV1Script(let s):
-            return s.data
-        case .plutusV2Script(let s):
-            return s.data
-        case .plutusV3Script(let s):
-            return s.data
-        }
     }
 }

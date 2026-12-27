@@ -103,7 +103,7 @@ struct WitnessRuleTests {
 
     // MARK: - Extraneous redeemer pre-check
 
-    @Test("WitnessRule emits extraneousRedeemer warning when redeemers present but no Plutus scripts")
+    @Test("WitnessRule emits extraneousRedeemer when redeemers present but no Plutus scripts")
     func extraneousRedeemerWarning() throws {
         let pp = try loadProtocolParams()
         let rule = WitnessRule()
@@ -134,8 +134,8 @@ struct WitnessRuleTests {
         let ctx = ValidationContext(resolvedInputs: [UTxO(input: input, output: output)])
         let issues = try rule.validate(transaction: tx, context: ctx, protocolParams: pp)
 
-        let warning = issues.filter { $0.kind == .extraneousRedeemer && $0.isWarning }
-        #expect(!warning.isEmpty, "Expected extraneousRedeemer warning")
+        let errors = issues.filter { $0.kind == .extraneousRedeemer && !$0.isWarning }
+        #expect(!errors.isEmpty, "Expected an extraneousRedeemer error")
     }
 
     /// The same transaction with its input unresolved. Nothing is known about
@@ -214,7 +214,7 @@ struct WitnessRuleTests {
             context: ValidationContext(resolvedInputs: [UTxO(input: input, output: output)]),
             protocolParams: pp
         )
-        #expect(resolved.contains { $0.kind == .extraneousScript && $0.isWarning })
+        #expect(resolved.contains { $0.kind == .extraneousScript && !$0.isWarning })
         #expect(!resolved.contains { $0.kind == .cannotCheckUnusedWitnesses })
     }
 
@@ -391,8 +391,8 @@ struct WitnessRuleTests {
             "Expected nativeScriptFailed when required key hash not in witnesses")
     }
 
-    @Test("WitnessRule correctly identifies extraneous script witness (warning)")
-    func extraneousScriptWarning() throws {
+    @Test("WitnessRule correctly identifies extraneous script witness")
+    func extraneousScriptError() throws {
         let pp = try loadProtocolParams()
         let rule = WitnessRule()
 
@@ -422,8 +422,8 @@ struct WitnessRuleTests {
         let ctx = ValidationContext(resolvedInputs: [resolvedUTxO])
         let issues = try rule.validate(transaction: tx, context: ctx, protocolParams: pp)
 
-        let extraneousScriptWarnings = issues.filter { $0.kind == .extraneousScript && $0.isWarning }
-        #expect(!extraneousScriptWarnings.isEmpty,
-            "Expected extraneousScript warning for script not required by any input")
+        let extraneousScriptErrors = issues.filter { $0.kind == .extraneousScript && !$0.isWarning }
+        #expect(!extraneousScriptErrors.isEmpty,
+            "Expected an extraneousScript error for script not required by any input")
     }
 }

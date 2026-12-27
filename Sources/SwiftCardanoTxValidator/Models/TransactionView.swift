@@ -103,6 +103,9 @@ public struct TransactionView: Sendable, Codable, Equatable {
     public var scripts: [ScriptView] = []
     /// Redeemers, each with its tag and what it is for.
     public var redeemers: [RedeemerView] = []
+    /// The protocol parameter update of an era before Conway: its epoch, and
+    /// each parameter as `<genesis key hash>.<parameter>`.
+    public var protocolUpdate: [FieldView]? = nil
 }
 
 // MARK: - Nested OutputView
@@ -199,14 +202,15 @@ extension TransactionView {
             auxiliaryDataHash: auxHashHex,
             possibleEras: tx.possibleEras.description,
             withdrawals: DetailViews.withdrawals(body),
-            certificates: DetailViews.certificates(body),
+            certificates: try DetailViews.certificates(body),
             votes: DetailViews.votes(body),
             proposals: DetailViews.proposals(body),
             currentTreasuryAmount: body.currentTreasuryAmount,
             treasuryDonation: body.treasuryDonation.map { UInt64($0.value) },
-            datums: DetailViews.datums(witnesses),
+            datums: try DetailViews.datums(witnesses),
             scripts: DetailViews.scripts(witnesses),
-            redeemers: DetailViews.redeemers(tx)
+            redeemers: DetailViews.redeemers(tx),
+            protocolUpdate: DetailViews.update(body.update)
         )
     }
 }

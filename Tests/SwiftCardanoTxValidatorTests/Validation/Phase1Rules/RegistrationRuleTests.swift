@@ -219,9 +219,9 @@ struct RegistrationRuleTests {
         #expect(issues.contains { $0.kind == .stakePoolNotRegistered })
     }
 
-    // MARK: - DRep already registered (warning)
+    // MARK: - DRep already registered
 
-    @Test("drepAlreadyRegistered warning when re-registering")
+    @Test("drepAlreadyRegistered when re-registering")
     func drepAlreadyRegistered() throws {
         let cred = makeDRepCred(0x30)
         let drepId = "\(cred)"
@@ -232,14 +232,12 @@ struct RegistrationRuleTests {
             ]
         )
         let issues = try runRule(certs: [cert], context: ctx)
-        let warning = issues.first { $0.kind == .drepAlreadyRegistered }
-        #expect(warning != nil)
-        #expect(warning?.isWarning == true)
+        #expect(issues.contains { $0.kind == .drepAlreadyRegistered && !$0.isWarning })
     }
 
-    // MARK: - DRep not registered (deregistration warning)
+    // MARK: - DRep not registered (deregistration)
 
-    @Test("drepNotRegistered warning when deregistering an unregistered DRep")
+    @Test("drepNotRegistered when deregistering an unregistered DRep")
     func drepNotRegistered() throws {
         let cred = makeDRepCred(0x31)
         let drepId = "\(cred)"
@@ -250,12 +248,10 @@ struct RegistrationRuleTests {
             ]
         )
         let issues = try runRule(certs: [cert], context: ctx)
-        let warning = issues.first { $0.kind == .drepNotRegistered }
-        #expect(warning != nil)
-        #expect(warning?.isWarning == true)
+        #expect(issues.contains { $0.kind == .drepNotRegistered && !$0.isWarning })
     }
 
-    // MARK: - Duplicate registration in tx (warning)
+    // MARK: - Duplicate registration in tx
 
     @Test("duplicateRegistrationInTx when same stake key registered twice")
     func duplicateStakeRegistration() throws {
@@ -269,9 +265,7 @@ struct RegistrationRuleTests {
             ]
         )
         let issues = try runRule(certs: [cert1, cert2], context: ctx)
-        let warning = issues.first { $0.kind == .duplicateRegistrationInTx }
-        #expect(warning != nil)
-        #expect(warning?.isWarning == true)
+        #expect(issues.contains { $0.kind == .duplicateRegistrationInTx && !$0.isWarning })
     }
 
     // MARK: - Committee unknown
@@ -294,19 +288,17 @@ struct RegistrationRuleTests {
                 committeeHotCredential: hotCred
             )
         )
-        // Empty committee lists = unknown
-        _ = ValidationContext(
-            currentCommitteeMembers: [],
-            potentialCommitteeMembers: []
-        )
-        // Need at least one chain-state array non-empty for the rule to run
-        let ctxWithState = ValidationContext(
-            accountContexts: [AccountInputContext(rewardAddress: "dummy", isRegistered: false)],
-            currentCommitteeMembers: [],
-            potentialCommitteeMembers: []
-        )
-        let issues = try runRule(certs: [cert], context: ctxWithState)
+        // The context names a member, and it is another one.
+        let context = ValidationContext(currentCommitteeMembers: [
+            CommitteeInputContext(committeeColdCredential: String(repeating: "52", count: 28)),
+        ])
+        let issues = try runRule(certs: [cert], context: context)
         #expect(issues.contains { $0.kind == .committeeIsUnknown })
+
+        // One that names none leaves it open.
+        let without = try runRule(certs: [cert], context: ValidationContext(
+            accountContexts: [AccountInputContext(rewardAddress: "dummy", isRegistered: false)]))
+        #expect(without.map(\.kind) == [.cannotCheckCertificate])
     }
 
     // MARK: - Committee previously resigned

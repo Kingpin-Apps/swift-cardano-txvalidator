@@ -48,11 +48,14 @@ public struct TxValidator: Sendable {
     /// Inspect a transaction and return the complete list of chain state that must be
     /// fetched before running full validation.
     ///
-    /// - Parameter cborHex: Hex-encoded CBOR transaction.
+    /// - Parameters:
+    ///   - cborHex: Hex-encoded CBOR transaction.
+    ///   - network: The network of the stake addresses that certificates name by
+    ///     credential alone. Without one it is read off the transaction.
     /// - Returns: Structured list of everything the caller must fetch.
-    public func necessaryData(cborHex: String) throws -> NecessaryData {
+    public func necessaryData(cborHex: String, network: NetworkId? = nil) throws -> NecessaryData {
         let transaction = try parser.parse(cborHex: cborHex)
-        return NecessaryData.from(transaction)
+        return NecessaryData.from(transaction, network: network)
     }
 
     /// Extract all fields of a transaction as a flat list.
@@ -73,29 +76,16 @@ public struct TxValidator: Sendable {
         protocolParams: ProtocolParameters,
         context: ValidationContext = ValidationContext()
     ) async throws -> TxValidatorReport {
-
-        let transaction = try parser.parse(cborHex: cborHex)
-        let txView = try parser.buildView(transaction: transaction)
-
-        let phase1Result = try await phase1.validate(
-            transaction: transaction,
-            context: context,
-            protocolParams: protocolParams
-        )
-
-        return TxValidatorReport(
-            transactionView: txView,
-            phase1Result: phase1Result,
-            phase2Result: nil,
-            redeemerEvalResults: nil
-        )
+        try await validate(cborHex: cborHex, protocolParams: protocolParams, context: context, chainContext: nil)
     }
 
     // MARK: - Validate (Phase-1 + Phase-2)
 
     /// Full validation pipeline: parse → Phase-1 → Phase-2 (if requested).
     ///
-    /// Phase-1 and Phase-2 are run **concurrently** via `async let` when both are requested.
+    /// The transaction is read by the latest era whose ledger reads it. When
+    /// the context names a later era, that it is unreadable there is an error;
+    /// when it names none, the transaction is validated under an era that reads it.
     ///
     /// - Parameters:
     ///   - cborHex: Hex-encoded CBOR transaction.
@@ -108,41 +98,21 @@ public struct TxValidator: Sendable {
         context: ValidationContext = ValidationContext(),
         chainContext: (any ChainContext)? = nil
     ) async throws -> TxValidatorReport {
-
-        let transaction = try parser.parse(cborHex: cborHex)
-        let txView = try parser.buildView(transaction: transaction)
-
-        logger.debug("Validating transaction \(txView.txId)")
-
-        // Run Phase-1 first, then Phase-2.
-        // Note: async let parallelism is not used here because `ProtocolParameters`
-        // and `any ChainContext` are not unconditionally `Sendable` in SwiftCardanoCore,
-        // so Swift 6 prohibits sending them into concurrent child tasks.
-        // Phase-1 rules still run (sequentially) and Phase-2 delegates to PhaseTwo
-        // which uses structured concurrency internally.
-        let phase1Result = try await phase1.validate(
-            transaction: transaction,
-            context: context,
-            protocolParams: protocolParams
-        )
-
-        let phase2Outcome: Phase2Outcome?
-        if let chainContext, transaction.transactionWitnessSet.redeemers != nil {
-            phase2Outcome = try await phase2.evaluate(
-                transaction: transaction,
-                resolvedInputs: context.resolvedInputs,
-                chainContext: chainContext
-            )
-        } else {
-            phase2Outcome = nil
+        let decoded = try parser.decode(cborHex: cborHex)
+        let era = context.era ?? decoded.possibleEras.latest
+        var issues: [ValidationError] = []
+        if era > decoded.era {
+            issues.append(ValidationError(
+                kind: .undecodableInEra,
+                fieldPath: "transaction",
+                message: "The \(era) ledger cannot read this transaction, only the \(decoded.era) one can: "
+                    + (decoded.refusals[era] ?? "it does not decode") + ".",
+                hint: "Encode the transaction by the rules of the \(era) era."
+            ))
         }
-
-        return TxValidatorReport(
-            transactionView: txView,
-            phase1Result: phase1Result,
-            phase2Result: phase2Outcome?.result,
-            redeemerEvalResults: phase2Outcome?.redeemerEvalResults
-        )
+        return try await validate(
+            transaction: decoded.transaction, view: try parser.buildView(decoded), protocolParams: protocolParams,
+            context: context.with(era: era), chainContext: chainContext, decodeIssues: issues)
     }
 
     // MARK: - Transaction overloads
@@ -153,8 +123,8 @@ public struct TxValidator: Sendable {
     }
 
     /// Return the chain-state fetch requirements for an already-decoded transaction.
-    public func necessaryData(transaction: Transaction) -> NecessaryData {
-        NecessaryData.from(transaction)
+    public func necessaryData(transaction: Transaction, network: NetworkId? = nil) -> NecessaryData {
+        NecessaryData.from(transaction, network: network)
     }
 
     /// Run Phase-1 ledger rule checks on an already-decoded transaction.
@@ -169,20 +139,8 @@ public struct TxValidator: Sendable {
         context: ValidationContext = ValidationContext()
     ) async throws -> TxValidatorReport {
 
-        let txView = try parser.buildView(transaction: transaction)
-
-        let phase1Result = try await phase1.validate(
-            transaction: transaction,
-            context: context,
-            protocolParams: protocolParams
-        )
-
-        return TxValidatorReport(
-            transactionView: txView,
-            phase1Result: phase1Result,
-            phase2Result: nil,
-            redeemerEvalResults: nil
-        )
+        try await validate(
+            transaction: transaction, protocolParams: protocolParams, context: context, chainContext: nil)
     }
 
     /// Full validation pipeline on an already-decoded transaction: Phase-1 → Phase-2 (if requested).
@@ -199,30 +157,60 @@ public struct TxValidator: Sendable {
         chainContext: (any ChainContext)? = nil
     ) async throws -> TxValidatorReport {
 
-        let txView = try parser.buildView(transaction: transaction)
+        try await validate(
+            transaction: transaction, view: try parser.buildView(transaction: transaction),
+            protocolParams: protocolParams, context: context, chainContext: chainContext, decodeIssues: [])
+    }
 
-        logger.debug("Validating transaction \(txView.txId)")
+    /// Phase 1, then phase 2 if there is a chain context and a script to run.
+    ///
+    /// One after another: `ProtocolParameters` and `any ChainContext` are not
+    /// unconditionally `Sendable`, so they cannot go to concurrent child tasks.
+    private func validate(
+        transaction: Transaction,
+        view: TransactionView,
+        protocolParams: ProtocolParameters,
+        context: ValidationContext,
+        chainContext: (any ChainContext)?,
+        decodeIssues: [ValidationError]
+    ) async throws -> TxValidatorReport {
+        logger.debug("Validating transaction \(view.txId)")
 
-        let phase1Result = try await phase1.validate(
-            transaction: transaction,
-            context: context,
-            protocolParams: protocolParams
-        )
+        var issues = decodeIssues
+        issues += try await phase1.validate(
+            transaction: transaction, context: context, protocolParams: protocolParams
+        ).allIssues
 
-        let phase2Outcome: Phase2Outcome?
-        if let chainContext, transaction.transactionWitnessSet.redeemers != nil {
-            phase2Outcome = try await phase2.evaluate(
+        let hasScripts = try Phase2Validator.isNeeded(for: transaction, context: context)
+        var phase2Outcome: Phase2Outcome?
+        if hasScripts, let chainContext {
+            let outcome = try await phase2.evaluate(
                 transaction: transaction,
                 resolvedInputs: context.resolvedInputs,
                 chainContext: chainContext
             )
-        } else {
-            phase2Outcome = nil
+            // Both phases find a script that has no redeemer. Say it once.
+            let found = Set(issues.filter { $0.kind == .missingRedeemer }.map(\.message))
+            let remaining = outcome.result.allIssues.filter {
+                $0.kind != .missingRedeemer || !found.contains($0.message)
+            }
+            phase2Outcome = Phase2Outcome(
+                result: remaining.isEmpty ? .valid : .invalid(remaining),
+                redeemerEvalResults: outcome.redeemerEvalResults)
+        } else if hasScripts, !transaction.valid {
+            issues.append(ValidationError(
+                kind: .cannotCheckValidityFlag,
+                fieldPath: "transaction.valid",
+                message: "The transaction is marked invalid. Whether its scripts fail was not checked: "
+                    + "they were not run.",
+                hint: "Validate with a chain context to run the scripts.",
+                isWarning: true
+            ))
         }
 
         return TxValidatorReport(
-            transactionView: txView,
-            phase1Result: phase1Result,
+            transactionView: view,
+            phase1Result: issues.isEmpty ? .valid : .invalid(issues),
             phase2Result: phase2Outcome?.result,
             redeemerEvalResults: phase2Outcome?.redeemerEvalResults
         )
@@ -259,8 +247,17 @@ public struct TxValidatorReport: Sendable, Codable {
     }
 
     /// `true` if there are no hard errors in either phase.
+    ///
+    /// Warnings do not count, and one may say that a check was not made: ask
+    /// for ``isComplete`` too before relying on the answer.
     public var isValid: Bool {
         phase1Result.isValid && (phase2Result?.isValid ?? true)
+    }
+
+    /// `true` if every check was made: no input or chain state was missing, and
+    /// the transaction's Plutus scripts, if it has any, were run.
+    public var isComplete: Bool {
+        phase1Result.isComplete && (phase2Result?.isComplete ?? !transactionView.hasPlutusScripts)
     }
 
     // MARK: - JSON export

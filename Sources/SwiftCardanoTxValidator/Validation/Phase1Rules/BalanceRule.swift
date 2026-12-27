@@ -4,10 +4,14 @@ import SwiftCardanoCore
 
 /// Verifies that the transaction conserves value:
 /// ```
-/// Σ(inputs) + Σ(withdrawals) + Σ(refunds) == Σ(outputs) + fee + Σ(deposits) + donation
+/// Σ(inputs) + mint + Σ(withdrawals) + Σ(refunds) == Σ(outputs) + fee + Σ(deposits) + donation
 /// ```
+/// in lovelace and in every native asset.
 ///
 /// Requires `context.resolvedInputs` to be populated; skips the check otherwise.
+///
+/// Also checks each deposit against the parameters, each refund against the deposit
+/// that was paid, and each withdrawal against its account.
 public struct BalanceRule: ValidationRule {
     public let name = "balance"
 
@@ -23,112 +27,124 @@ public struct BalanceRule: ValidationRule {
         var issues: [ValidationError] = []
 
         // -----------------------------------------------------------------------
-        // MARK: Per-cert deposit/refund mismatch checks
+        // MARK: Deposits and refunds of certificates
         // -----------------------------------------------------------------------
-        if let certs = body.certificates {
-            let expectedStakeDeposit = protocolParams.stakeAddressDeposit
-            let expectedDRepDeposit  = protocolParams.dRepDeposit
+        // The certificates take effect one after another, so a refund is of the
+        // deposit held when its turn comes.
+        let stakeDeposit = Coin(protocolParams.stakeAddressDeposit)
+        let drepDeposit = Coin(protocolParams.dRepDeposit)
+        // Net deposits: Σ(deposits) - Σ(refunds), goes on the output side.
+        // Positive = net ADA locked with protocol; negative = net ADA returned to wallet.
+        var netDepositLovelace = BigInt(0)
+        var state = CertificateState(context: context, protocolParams: protocolParams, withdrawals: body.withdrawals)
 
-            for (i, cert) in certs.asList.enumerated() {
-                switch cert {
-                case .register(let r):
-                    if Int(r.coin) != expectedStakeDeposit {
-                        issues.append(ValidationError(
-                            kind: .depositMismatch,
-                            fieldPath: "transaction_body.certificates[\(i)]",
-                            message: "Register cert deposit \(r.coin) lovelace does not match "
-                                + "stakeAddressDeposit \(expectedStakeDeposit) lovelace.",
-                            hint: "Set the deposit to \(expectedStakeDeposit) lovelace."
-                        ))
-                    }
-                case .unregister(let u):
-                    if Int(u.coin) != expectedStakeDeposit {
-                        issues.append(ValidationError(
-                            kind: .depositMismatch,
-                            fieldPath: "transaction_body.certificates[\(i)]",
-                            message: "Unregister cert refund \(u.coin) lovelace does not match "
-                                + "stakeAddressDeposit \(expectedStakeDeposit) lovelace.",
-                            hint: "Set the refund to \(expectedStakeDeposit) lovelace."
-                        ))
-                    }
-                case .registerDRep(let r):
-                    if Int(r.coin) != expectedDRepDeposit {
-                        issues.append(ValidationError(
-                            kind: .depositMismatch,
-                            fieldPath: "transaction_body.certificates[\(i)]",
-                            message: "RegisterDRep cert deposit \(r.coin) lovelace does not match "
-                                + "dRepDeposit \(expectedDRepDeposit) lovelace.",
-                            hint: "Set the deposit to \(expectedDRepDeposit) lovelace."
-                        ))
-                    }
-                case .unRegisterDRep(let u):
-                    if Int(u.coin) != expectedDRepDeposit {
-                        issues.append(ValidationError(
-                            kind: .depositMismatch,
-                            fieldPath: "transaction_body.certificates[\(i)]",
-                            message: "UnRegisterDRep cert refund \(u.coin) lovelace does not match "
-                                + "dRepDeposit \(expectedDRepDeposit) lovelace.",
-                            hint: "Set the refund to \(expectedDRepDeposit) lovelace."
-                        ))
-                    }
-                case .stakeRegisterDelegate(let d):
-                    if Int(d.coin) != expectedStakeDeposit {
-                        issues.append(ValidationError(
-                            kind: .depositMismatch,
-                            fieldPath: "transaction_body.certificates[\(i)]",
-                            message: "StakeRegisterDelegate cert deposit \(d.coin) lovelace does not match "
-                                + "stakeAddressDeposit \(expectedStakeDeposit) lovelace.",
-                            hint: "Set the deposit to \(expectedStakeDeposit) lovelace."
-                        ))
-                    }
-                case .voteRegisterDelegate(let d):
-                    if Int(d.coin) != expectedStakeDeposit {
-                        issues.append(ValidationError(
-                            kind: .depositMismatch,
-                            fieldPath: "transaction_body.certificates[\(i)]",
-                            message: "VoteRegisterDelegate cert deposit \(d.coin) lovelace does not match "
-                                + "stakeAddressDeposit \(expectedStakeDeposit) lovelace.",
-                            hint: "Set the deposit to \(expectedStakeDeposit) lovelace."
-                        ))
-                    }
-                case .stakeVoteRegisterDelegate(let d):
-                    if Int(d.coin) != expectedStakeDeposit {
-                        issues.append(ValidationError(
-                            kind: .depositMismatch,
-                            fieldPath: "transaction_body.certificates[\(i)]",
-                            message: "StakeVoteRegisterDelegate cert deposit \(d.coin) lovelace does not match "
-                                + "stakeAddressDeposit \(expectedStakeDeposit) lovelace.",
-                            hint: "Set the deposit to \(expectedStakeDeposit) lovelace."
-                        ))
-                    }
-                case .poolRegistration(let p):
-                    // Pool registration deposit check: first-time registration requires
-                    // stakePoolDeposit; re-registration (update) requires no deposit.
-                    if !context.poolContexts.isEmpty {
-                        let poolId = "\(p.poolParams.poolOperator)"
-                        let isAlreadyRegistered = context.findPoolContext(poolId: poolId)?.isRegistered ?? false
-                        if !isAlreadyRegistered {
-                            // First-time registration — deposit should match stakePoolDeposit
-                            // (poolRegistration cert has no explicit deposit field; the protocol
-                            // expects exactly stakePoolDeposit, so we just emit a per-cert note
-                            // that the deposit will be charged)
-                        } else {
-                            // Re-registration (update) — no deposit required, but if the balance
-                            // equation counts a deposit here it would be wrong. Handled in the
-                            // aggregate section below.
-                        }
-                    }
-                default:
+        for (i, cert) in (body.certificates?.asList ?? []).enumerated() {
+            let fieldPath = "transaction_body.certificates[\(i)]"
+
+            func checkDeposit(_ coin: Coin, _ expected: Coin, _ what: String, _ parameter: String) {
+                netDepositLovelace += BigInt(coin)
+                guard coin != expected else { return }
+                issues.append(ValidationError(
+                    kind: .depositMismatch,
+                    fieldPath: fieldPath,
+                    message: "\(what) cert deposit \(coin) lovelace does not match "
+                        + "\(parameter) \(expected) lovelace.",
+                    hint: "Set the deposit to \(expected) lovelace."
+                ))
+            }
+
+            /// A refund is of what was paid. When that is not known, today's
+            /// parameter only makes it likely.
+            func checkRefund(
+                _ coin: Coin, paid: CertificateState.Deposit, parameter: Coin, _ what: String, _ parameterName: String,
+                unknown: ValidationError.Kind, hasContext: Bool
+            ) {
+                netDepositLovelace -= BigInt(coin)
+                switch paid {
+                case .paid(let paid) where coin != paid:
+                    issues.append(ValidationError(
+                        kind: .depositMismatch,
+                        fieldPath: fieldPath,
+                        message: "\(what) refund \(coin) lovelace does not match "
+                            + "the \(paid) lovelace deposit that was paid.",
+                        hint: "Set the refund to \(paid) lovelace."
+                    ))
+                case .paid:
+                    break
+                case .unknown where hasContext || coin != parameter:
+                    let comparison = coin == parameter ? "equals" : "differs from"
+                    issues.append(ValidationError(
+                        kind: unknown,
+                        fieldPath: fieldPath,
+                        message: "Cannot verify the \(what) refund of \(coin) lovelace: the deposit that was paid "
+                            + "is not known. The refund \(comparison) today's \(parameterName) of \(parameter).",
+                        hint: "Supply the deposit that was paid in the validation context.",
+                        isWarning: true
+                    ))
+                case .unknown:
                     break
                 }
             }
+
+            switch cert {
+            case .stakeRegistration:
+                netDepositLovelace += BigInt(stakeDeposit)
+            case .register(let r):
+                checkDeposit(r.coin, stakeDeposit, "Register", "stakeAddressDeposit")
+            case .stakeRegisterDelegate(let d):
+                checkDeposit(d.coin, stakeDeposit, "StakeRegisterDelegate", "stakeAddressDeposit")
+            case .voteRegisterDelegate(let d):
+                checkDeposit(d.coin, stakeDeposit, "VoteRegisterDelegate", "stakeAddressDeposit")
+            case .stakeVoteRegisterDelegate(let d):
+                checkDeposit(d.coin, stakeDeposit, "StakeVoteRegisterDelegate", "stakeAddressDeposit")
+            case .registerDRep(let r):
+                checkDeposit(r.coin, drepDeposit, "RegisterDRep", "dRepDeposit")
+            case .unregister(let u):
+                checkRefund(
+                    u.coin, paid: state.accountDeposit(RegistrationKey.of(u.stakeCredential)),
+                    parameter: stakeDeposit, "stake deregistration", "stakeAddressDeposit",
+                    unknown: .cannotCheckStakeDeregistrationRefund, hasContext: !context.accountContexts.isEmpty)
+            case .unRegisterDRep(let u):
+                checkRefund(
+                    u.coin, paid: state.drepDeposit(RegistrationKey.of(u.drepCredential)),
+                    parameter: drepDeposit, "DRep deregistration", "dRepDeposit",
+                    unknown: .cannotCheckDRepDeregistrationRefund, hasContext: !context.drepContexts.isEmpty)
+            case .stakeDeregistration(let d):
+                // The certificate states no refund; the ledger pays back what
+                // was paid.
+                guard case .paid(let paid) = state.accountDeposit(RegistrationKey.of(d.stakeCredential)) else {
+                    netDepositLovelace -= BigInt(stakeDeposit)
+                    break
+                }
+                netDepositLovelace -= BigInt(paid)
+                if paid != stakeDeposit {
+                    // A wallet working from today's parameter gets it wrong.
+                    issues.append(ValidationError(
+                        kind: .changedDepositRefund,
+                        fieldPath: fieldPath,
+                        message: "This deregistration refunds the \(paid) lovelace deposit that was "
+                            + "paid, not today's stakeAddressDeposit of \(stakeDeposit).",
+                        isWarning: true
+                    ))
+                }
+            case .poolRegistration(let p):
+                // Only a pool that is not registered yet pays; for one that is,
+                // this is an update.
+                if state.pool(RegistrationKey.of(p.poolParams.poolOperator)) != .registered {
+                    netDepositLovelace += BigInt(protocolParams.stakePoolDeposit)
+                }
+            case .stakeDelegation, .poolRetirement, .genesisKeyDelegation, .moveInstantaneousRewards, .voteDelegate,
+                .stakeVoteDelegate, .authCommitteeHot, .resignCommitteeCold, .updateDRep:
+                break
+            }
+            state.apply(cert)
         }
 
         // Per-proposal deposit check
         if let proposals = body.proposalProcedures {
             let expectedGovDeposit = protocolParams.govActionDeposit
             for (i, proposal) in proposals.elementsOrdered.enumerated() {
-                if Int(proposal.deposit) != expectedGovDeposit {
+                if BigInt(proposal.deposit) != BigInt(expectedGovDeposit) {
                     issues.append(ValidationError(
                         kind: .depositMismatch,
                         fieldPath: "transaction_body.proposal_procedures[\(i)]",
@@ -159,139 +175,61 @@ public struct BalanceRule: ValidationRule {
         // -----------------------------------------------------------------------
         // MARK: Withdrawal validation (requires accountContexts)
         // -----------------------------------------------------------------------
-        if let withdrawals = body.withdrawals, !context.accountContexts.isEmpty {
+        // Withdrawals come before certificates, so they are judged by the chain
+        // state alone.
+        let needsDRep = (context.era ?? .conway) >= .conway && protocolParams.protocolVersion.major >= 10
+        if let withdrawals = body.withdrawals, !context.accountContexts.isEmpty || !context.unavailable.isEmpty {
             for (i, (rewardAccount, amount)) in withdrawals.data.enumerated() {
+                let fieldPath = "transaction_body.withdrawals[\(i)]"
                 let rewardAddress = rewardAccount.toHexString()
-                if let accountCtx = context.findAccountContext(rewardAddress: rewardAddress) {
-                    if accountCtx.isRegistered {
-                        // Check withdrawal amount matches balance
-                        if let balance = accountCtx.balance, amount != balance {
-                            issues.append(ValidationError(
-                                kind: .wrongWithdrawalAmount,
-                                fieldPath: "transaction_body.withdrawals[\(i)]",
-                                message: "Withdrawal amount \(amount) lovelace does not match "
-                                    + "reward balance \(balance) lovelace for \(rewardAddress).",
-                                hint: "Set the withdrawal amount to \(balance) lovelace."
-                            ))
-                        }
-                        // Check DRep delegation. Only key-hash accounts need
-                        // one; header bit 4 marks a script-hash account.
-                        let isScriptAccount = rewardAccount.first.map { $0 & 0x10 != 0 } ?? false
-                        if accountCtx.delegatedToDRep == nil, !isScriptAccount {
-                            issues.append(ValidationError(
-                                kind: .withdrawalNotDelegatedToDRep,
-                                fieldPath: "transaction_body.withdrawals[\(i)]",
-                                message: "Withdrawal from \(rewardAddress) not allowed: "
-                                    + "stake credential is not delegated to a DRep."
-                            ))
-                        }
-                    } else {
+                // SignatureRule reports what is no reward account.
+                guard let key = RegistrationKey.of(rewardAccount: rewardAccount) else { continue }
+                guard let account = context.accounts[key] else {
+                    // ChainLookupRule reports a failed lookup.
+                    if !context.isUnavailable(.account, key) {
                         issues.append(ValidationError(
                             kind: .rewardAccountNotExisting,
-                            fieldPath: "transaction_body.withdrawals[\(i)]",
-                            message: "Reward account \(rewardAddress) is not registered."
+                            fieldPath: fieldPath,
+                            message: "Reward account \(rewardAddress) does not exist."
                         ))
                     }
-                } else {
+                    continue
+                }
+                guard account.isRegistered else {
                     issues.append(ValidationError(
                         kind: .rewardAccountNotExisting,
-                        fieldPath: "transaction_body.withdrawals[\(i)]",
-                        message: "Reward account \(rewardAddress) does not exist."
+                        fieldPath: fieldPath,
+                        message: "Reward account \(rewardAddress) is not registered."
+                    ))
+                    continue
+                }
+                // Check withdrawal amount matches balance
+                if let balance = account.balance, amount != balance {
+                    issues.append(ValidationError(
+                        kind: .wrongWithdrawalAmount,
+                        fieldPath: fieldPath,
+                        message: "Withdrawal amount \(amount) lovelace does not match "
+                            + "reward balance \(balance) lovelace for \(rewardAddress).",
+                        hint: "Set the withdrawal amount to \(balance) lovelace."
                     ))
                 }
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // MARK: Stake deregistration refund check (requires accountContexts)
-        // -----------------------------------------------------------------------
-        if let certs = body.certificates, !context.accountContexts.isEmpty {
-            for (i, cert) in certs.asList.enumerated() {
-                switch cert {
-                case .unregister(let u):
-                    if let accountCtx = context.findAccountContext(stakeCredential: u.stakeCredential) {
-                        if let payedDeposit = accountCtx.payedDeposit {
-                            if u.coin != payedDeposit {
-                                issues.append(ValidationError(
-                                    kind: .depositMismatch,
-                                    fieldPath: "transaction_body.certificates[\(i)]",
-                                    message: "Stake deregistration refund \(u.coin) lovelace does not match "
-                                        + "original deposit \(payedDeposit) lovelace.",
-                                    hint: "Set the refund to \(payedDeposit) lovelace."
-                                ))
-                            }
-                        } else {
-                            issues.append(ValidationError(
-                                kind: .cannotCheckStakeDeregistrationRefund,
-                                fieldPath: "transaction_body.certificates[\(i)]",
-                                message: "Cannot verify stake deregistration refund: "
-                                    + "original deposit amount is not available from chain state.",
-                                isWarning: true
-                            ))
-                        }
-                    } else {
+                // Check DRep delegation. Only key-hash accounts need one, and
+                // not in the bootstrap phase or before Conway.
+                if needsDRep, account.delegatedToDRep == nil, key.hasPrefix("key:") {
+                    if account.isDRepDelegationKnown == false {
                         issues.append(ValidationError(
-                            kind: .cannotCheckStakeDeregistrationRefund,
-                            fieldPath: "transaction_body.certificates[\(i)]",
-                            message: "Cannot verify stake deregistration refund: "
-                                + "account context not available.",
+                            kind: .cannotCheckWithdrawal,
+                            fieldPath: fieldPath,
+                            message: "Whether \(rewardAddress) is delegated to a DRep, which a withdrawal "
+                                + "needs, was not checked: the chain backend does not tell.",
                             isWarning: true
                         ))
-                    }
-                case .stakeDeregistration(let d):
-                    if let accountCtx = context.findAccountContext(stakeCredential: d.stakeCredential),
-                       let payedDeposit = accountCtx.payedDeposit,
-                       payedDeposit != protocolParams.stakeAddressDeposit {
-                        // The ledger refunds the deposit that was paid, which
-                        // a wallet working from today's parameter gets wrong.
-                        issues.append(ValidationError(
-                            kind: .cannotCheckStakeDeregistrationRefund,
-                            fieldPath: "transaction_body.certificates[\(i)]",
-                            message: "This deregistration refunds the \(payedDeposit) lovelace deposit that was "
-                                + "paid, not today's stakeAddressDeposit of \(protocolParams.stakeAddressDeposit).",
-                            isWarning: true
-                        ))
-                    }
-                default:
-                    break
-                }
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // MARK: DRep deregistration refund check (requires drepContexts)
-        // -----------------------------------------------------------------------
-        if let certs = body.certificates, !context.drepContexts.isEmpty {
-            for (i, cert) in certs.asList.enumerated() {
-                if case .unRegisterDRep(let u) = cert {
-                    let drepStr = "\(u.drepCredential)"
-                    if let drepCtx = context.findDRepContext(drepId: drepStr) {
-                        if let payedDeposit = drepCtx.payedDeposit {
-                            if u.coin != payedDeposit {
-                                issues.append(ValidationError(
-                                    kind: .depositMismatch,
-                                    fieldPath: "transaction_body.certificates[\(i)]",
-                                    message: "DRep deregistration refund \(u.coin) lovelace does not match "
-                                        + "original deposit \(payedDeposit) lovelace.",
-                                    hint: "Set the refund to \(payedDeposit) lovelace."
-                                ))
-                            }
-                        } else {
-                            issues.append(ValidationError(
-                                kind: .cannotCheckDRepDeregistrationRefund,
-                                fieldPath: "transaction_body.certificates[\(i)]",
-                                message: "Cannot verify DRep deregistration refund: "
-                                    + "original deposit amount is not available from chain state.",
-                                isWarning: true
-                            ))
-                        }
                     } else {
                         issues.append(ValidationError(
-                            kind: .cannotCheckDRepDeregistrationRefund,
-                            fieldPath: "transaction_body.certificates[\(i)]",
-                            message: "Cannot verify DRep deregistration refund: "
-                                + "DRep context not available.",
-                            isWarning: true
+                            kind: .withdrawalNotDelegatedToDRep,
+                            fieldPath: fieldPath,
+                            message: "Withdrawal from \(rewardAddress) not allowed: "
+                                + "stake credential is not delegated to a DRep."
                         ))
                     }
                 }
@@ -302,45 +240,21 @@ public struct BalanceRule: ValidationRule {
         // MARK: Aggregate balance check
         // -----------------------------------------------------------------------
 
-        guard !context.resolvedInputs.isEmpty else {
+        guard !context.resolvedInputs.isEmpty || !context.missingInputRefs.isEmpty else {
             // Without resolved inputs we cannot check the aggregate balance.
             return issues
         }
 
-        // -----------------------------------------------------------------------
-        // MARK: Spent input check (requires spentInputRefs from chain context)
-        // -----------------------------------------------------------------------
-        if !context.spentInputRefs.isEmpty {
-            for (i, input) in body.inputs.asArray.enumerated() {
-                let isSpent = context.spentInputRefs.contains {
-                    $0.transactionId == input.transactionId && $0.index == input.index
-                }
-                if isSpent {
-                    issues.append(ValidationError(
-                        kind: .inputAlreadySpent,
-                        fieldPath: "transaction_body.inputs[\(i)]",
-                        message: "Input \(input.transactionId)#\(input.index) has already been spent on-chain.",
-                        hint: "This UTxO no longer exists. The transaction will be rejected as a double-spend.",
-                    ))
-                }
-            }
-        }
-
-        // Build a lookup from (txId, index) → output for fast resolution
-        let utxoMap: [String: TransactionOutput] = Dictionary(
-            uniqueKeysWithValues: context.resolvedInputs.map { utxo in
-                let key = "\(utxo.input.transactionId)#\(utxo.input.index)"
-                return (key, utxo.output)
-            }
-        )
-
         // Sum of spending input values. An input that cannot be resolved
         // leaves the sum unknown — TransactionLimitsRule reports it as a bad
         // input — so the balance is not checked rather than misreported.
+        // Inputs are a set: one listed twice counts once.
         var inputLovelace = BigInt(0)
-        for input in body.inputs.asArray {
-            let key = "\(input.transactionId)#\(input.index)"
-            guard let resolved = utxoMap[key] else {
+        var assets = body.mint ?? MultiAsset([:])
+        var counted = Set<InputReference>()
+        for input in body.inputs.asArray where counted.insert(InputReference(input)).inserted {
+            guard let resolved = context.output(of: input) else {
+                let key = "\(input.transactionId)#\(input.index)"
                 issues.append(ValidationError(
                     kind: .cannotCheckBalance,
                     fieldPath: "transaction_body.inputs",
@@ -350,6 +264,22 @@ public struct BalanceRule: ValidationRule {
                 return issues
             }
             inputLovelace += resolved.amount.coin
+            assets += resolved.amount.multiAsset
+        }
+        for output in body.outputs { assets = assets - output.amount.multiAsset }
+
+        for (policy, asset) in assets.normalize().data {
+            for (name, quantity) in asset.data {
+                issues.append(ValidationError(
+                    kind: .valueNotConserved,
+                    fieldPath: "transaction_body",
+                    message: "Value not conserved: inputs and mint less outputs leave \(quantity) of asset "
+                        + "\(policy.payload.toHex).\(name.payload.toHex).",
+                    hint: quantity > 0
+                        ? "Send the rest to an output, or burn it."
+                        : "The outputs hold more of this asset than the inputs and the mint provide."
+                ))
+            }
         }
 
         // Sum of withdrawals (add to input side)
@@ -360,49 +290,6 @@ public struct BalanceRule: ValidationRule {
 
         let feeLovelace = BigInt(body.fee)
 
-        // Net deposits: Σ(deposits) - Σ(refunds), goes on the output side.
-        // Positive = net ADA locked with protocol; negative = net ADA returned to wallet.
-        var netDepositLovelace = BigInt(0)
-        // A pool registered earlier in this transaction is re-registered by a
-        // later certificate, which takes no second deposit.
-        var poolsRegisteredHere = Set<String>()
-        if let certs = body.certificates {
-            for cert in certs.asList {
-                switch cert {
-                    case .stakeRegistration:
-                        netDepositLovelace += BigInt(protocolParams.stakeAddressDeposit)
-                    case .stakeDeregistration(let d):
-                        // The ledger refunds the deposit that was paid, when
-                        // the chain state says what it was.
-                        let paid = context.findAccountContext(stakeCredential: d.stakeCredential)?.payedDeposit
-                        netDepositLovelace -= BigInt(paid ?? protocolParams.stakeAddressDeposit)
-                    case .register(let r):
-                        netDepositLovelace += BigInt(r.coin)
-                    case .unregister(let u):
-                        netDepositLovelace -= BigInt(u.coin)
-                    case .poolRegistration(let p):
-                        // Only count deposit for first-time registration.
-                        // Re-registration (pool already exists) is a parameter update — no deposit.
-                        let poolId = "\(p.poolParams.poolOperator)"
-                        let isReRegistration = context.findPoolContext(poolId: poolId)?.isRegistered ?? false
-                        if !isReRegistration && poolsRegisteredHere.insert(poolId).inserted {
-                            netDepositLovelace += BigInt(protocolParams.stakePoolDeposit)
-                        }
-                    case .registerDRep(let r):
-                        netDepositLovelace += BigInt(r.coin)
-                    case .unRegisterDRep(let u):
-                        netDepositLovelace -= BigInt(u.coin)
-                    case .stakeRegisterDelegate(let d):
-                        netDepositLovelace += BigInt(d.coin)
-                    case .voteRegisterDelegate(let d):
-                        netDepositLovelace += BigInt(d.coin)
-                    case .stakeVoteRegisterDelegate(let d):
-                        netDepositLovelace += BigInt(d.coin)
-                    default:
-                        break
-                }
-            }
-        }
         // Governance action deposits (Conway): each proposal's own deposit,
         // as the ledger balances them. Whether that deposit is the right one
         // is the per-proposal check above.
@@ -412,27 +299,23 @@ public struct BalanceRule: ValidationRule {
 
         // Treasury donation (Conway)
         let donationLovelace = body.treasuryDonation.map { BigInt($0.value) } ?? 0
+
+        let inputTotal  = inputLovelace + withdrawalLovelace
+        let outputTotal = outputLovelace + feeLovelace + netDepositLovelace + donationLovelace
         
-        if inputLovelace > 0 {
-            
-            let inputTotal  = inputLovelace + withdrawalLovelace
-            let outputTotal = outputLovelace + feeLovelace + netDepositLovelace + donationLovelace
-            
-            if inputTotal != outputTotal {
-                let diff = inputTotal - outputTotal
-                issues.append(ValidationError(
-                    kind: .valueNotConserved,
-                    fieldPath: "transaction_body",
-                    message: "Value not conserved: "
-                    + "inputs+withdrawals=\(inputTotal) lovelace, "
-                    + "outputs+fee+deposits+donation=\(outputTotal) lovelace, "
-                    + "difference=\(diff) lovelace.",
-                    hint: diff > 0
-                    ? "Outputs are under-spending by \(diff) lovelace. Check for missing outputs or miscalculated fees."
-                    : "Outputs exceed inputs by \(-diff) lovelace. Check for missing inputs or overcounted outputs."
-                ))
-            }
-            
+        if inputTotal != outputTotal {
+            let diff = inputTotal - outputTotal
+            issues.append(ValidationError(
+                kind: .valueNotConserved,
+                fieldPath: "transaction_body",
+                message: "Value not conserved: "
+                + "inputs+withdrawals=\(inputTotal) lovelace, "
+                + "outputs+fee+deposits+donation=\(outputTotal) lovelace, "
+                + "difference=\(diff) lovelace.",
+                hint: diff > 0
+                ? "Outputs are under-spending by \(diff) lovelace. Check for missing outputs or miscalculated fees."
+                : "Outputs exceed inputs by \(-diff) lovelace. Check for missing inputs or overcounted outputs."
+            ))
         }
 
         return issues

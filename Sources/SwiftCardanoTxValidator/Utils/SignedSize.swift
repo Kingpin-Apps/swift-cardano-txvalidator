@@ -64,13 +64,9 @@ enum RequiredWitnesses {
         let body = transaction.transactionBody
         var hashes = Set(body.requiredSigners?.asList.map { $0.payload.toHex } ?? [])
 
-        let resolved = Dictionary(
-            context.resolvedInputs.map { ("\($0.input.transactionId)#\($0.input.index)", $0.output) },
-            uniquingKeysWith: { first, _ in first }
-        )
         let spent = body.inputs.asArray + (body.collateral?.asList ?? [])
         for input in spent {
-            guard let output = resolved["\(input.transactionId)#\(input.index)"],
+            guard let output = context.output(of: input),
                 output.address.addressType != .byron,
                 case .verificationKeyHash(let hash)? = output.address.paymentPart
             else { continue }
@@ -79,7 +75,8 @@ enum RequiredWitnesses {
         for certificate in body.certificates?.asList ?? [] {
             collectCertificateKeyHashes(certificate, into: &hashes)
         }
-        for (account, _) in body.withdrawals?.data ?? [:] where account.count == 29 && account[0] & 0x10 == 0 {
+        for (account, _) in body.withdrawals?.data ?? [:]
+        where Utils.isRewardAccount(account) && account[account.startIndex] & 0x10 == 0 {
             hashes.insert(account.dropFirst().toHex)
         }
         for (voter, _, _) in body.votingProcedures?.allVotes ?? [] {
@@ -90,33 +87,59 @@ enum RequiredWitnesses {
             case .constitutionalCommitteeHotScriptHash, .drepScriptHash: break
             }
         }
-        for script in transaction.transactionWitnessSet.nativeScripts?.asList ?? [] {
-            hashes.formUnion(fewestKeys(script))
+        let signed = witnessed(transaction)
+        for script in nativeScripts(transaction, context: context) {
+            hashes.formUnion(fewestKeys(script, having: signed))
         }
         return hashes
+    }
+
+    /// The native scripts whose signatures a transaction has to bring: all in
+    /// its witness set, and the reference scripts it needs.
+    private static func nativeScripts(_ transaction: Transaction, context: ValidationContext) -> [NativeScript] {
+        let witnesses = transaction.transactionWitnessSet.nativeScripts?.asList ?? []
+        guard let scripts = try? TransactionScripts(transaction, context: context) else { return witnesses }
+        let needed = Set(scripts.purposes.map(\.scriptHash))
+        return witnesses + scripts.references.compactMap { hash, script in
+            if needed.contains(hash), case .nativeScript(let native) = script { native } else { nil }
+        }
     }
 
     /// Key hashes (hex) the transaction's vkey witnesses sign for.
     static func witnessed(_ transaction: Transaction) -> Set<String> {
         Set((transaction.transactionWitnessSet.vkeyWitnesses?.asList ?? []).compactMap { witness in
-            (try? Hash().blake2b(data: witness.vkey.payload.prefix(32), digestSize: 28, encoder: RawEncoder.self))?.toHex
+            keyHash(witness.vkey.payload.prefix(32))
         })
     }
 
-    /// The fewest keys whose signatures satisfy `script`.
-    static func fewestKeys(_ script: NativeScript) -> Set<String> {
-        switch script {
-        case .scriptPubkey(let key):
-            return [key.keyHash.payload.toHex]
-        case .scriptAll(let all):
-            return all.scripts.reduce(into: Set<String>()) { $0.formUnion(fewestKeys($1)) }
-        case .scriptAny(let any):
-            return any.scripts.map(fewestKeys).min { $0.count < $1.count } ?? []
-        case .scriptNofK(let nOfK):
-            let options = nOfK.scripts.map(fewestKeys).sorted { $0.count < $1.count }
-            return options.prefix(Int(nOfK.required)).reduce(into: Set<String>()) { $0.formUnion($1) }
-        case .invalidBefore, .invalidHereAfter:
-            return []
+    /// The keys whose signatures satisfy `script` with the fewest still to be
+    /// added to those of `signed`, and of these the fewest keys.
+    ///
+    /// A script that is satisfied already asks for no more: the node sizes a
+    /// transaction as it is, whichever branch its signatures take.
+    static func fewestKeys(_ script: NativeScript, having signed: Set<String> = []) -> Set<String> {
+        func fewer(_ a: Set<String>, _ b: Set<String>) -> Bool {
+            (a.subtracting(signed).count, a.count) < (b.subtracting(signed).count, b.count)
         }
+        return script.fold { (script, options: [Set<String>]) in
+            switch script {
+            case .scriptPubkey(let key):
+                return [key.keyHash.payload.toHex]
+            case .scriptAll:
+                return options.reduce(into: []) { $0.formUnion($1) }
+            case .scriptAny:
+                return options.min(by: fewer) ?? []
+            case .scriptNofK(let nOfK):
+                // A count of zero or less needs no key.
+                return options.sorted(by: fewer).prefix(max(0, nOfK.required)).reduce(into: []) { $0.formUnion($1) }
+            case .invalidBefore, .invalidHereAfter:
+                return []
+            }
+        }
+    }
+
+    /// The hash of a public key, in hex.
+    static func keyHash(_ key: Data) -> String? {
+        (try? Hash().blake2b(data: key, digestSize: 28, encoder: RawEncoder.self))?.toHex
     }
 }

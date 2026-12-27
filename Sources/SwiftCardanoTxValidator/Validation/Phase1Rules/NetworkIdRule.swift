@@ -1,8 +1,13 @@
 import Foundation
 import SwiftCardanoCore
 
-/// Verifies that every output address's network ID matches the network ID declared
-/// in `transaction_body.network_id` (or the context network if the body omits it).
+/// Verifies that everything in the transaction that names a network names the same
+/// one: the body's `network_id`, the outputs and the collateral return, the
+/// withdrawals, and the reward accounts of pool registrations.
+///
+/// They are compared with the context's network, which is the node's. Without one,
+/// the body's own `network_id` or the first output stands in, which only finds a
+/// transaction that disagrees with itself.
 public struct NetworkIdRule: ValidationRule {
     public let name = "networkId"
 
@@ -16,21 +21,9 @@ public struct NetworkIdRule: ValidationRule {
 
         let body = transaction.transactionBody
 
-        // Determine the expected network ID:
-        // 1. From the transaction body field, if present
-        // 2. From the validation context network, if provided
-        // 3. Inferred from the first output address
-        let expectedNetworkId: NetworkId?
-
-        if let bodyNetworkId = body.networkId {
-            expectedNetworkId = bodyNetworkId == 1 ? .mainnet : .testnet
-        } else if let contextNetwork = context.network {
-            expectedNetworkId = contextNetwork
-        } else if let firstOutput = body.outputs.first {
-            expectedNetworkId = firstOutput.address.network
-        } else {
-            return []  // Nothing to check
-        }
+        let expectedNetworkId = context.network
+            ?? body.networkId.map { $0 == 1 ? .mainnet : .testnet }
+            ?? body.outputs.first?.address.network
 
         guard let expected = expectedNetworkId else { return [] }
 
@@ -77,6 +70,43 @@ public struct NetworkIdRule: ValidationRule {
             }
         }
 
+        // Check the reward accounts withdrawn from
+        for account in DetailViews.orderedAccounts(body.withdrawals) {
+            if let issue = Self.mismatch(
+                account, expected: expected, kind: .networkIdMismatch,
+                fieldPath: "transaction_body.withdrawals", what: "Withdrawal account") {
+                issues.append(issue)
+            }
+        }
+
+        // Check the reward accounts of pool registrations, as the ledger does
+        // from protocol version 5 on.
+        if protocolParams.protocolVersion.major > 4 {
+            for (i, certificate) in (body.certificates?.asList ?? []).enumerated() {
+                guard case .poolRegistration(let c) = certificate else { continue }
+                if let issue = Self.mismatch(
+                    c.poolParams.rewardAccount.payload, expected: expected, kind: .networkIdMismatch,
+                    fieldPath: "transaction_body.certificates[\(i)]", what: "Pool reward account") {
+                    issues.append(issue)
+                }
+            }
+        }
+
         return issues
+    }
+
+    /// The finding for a reward account on another network than `expected`.
+    static func mismatch(
+        _ account: RewardAccount, expected: NetworkId, kind: ValidationError.Kind, fieldPath: String, what: String
+    ) -> ValidationError? {
+        guard Utils.isRewardAccount(account) else { return nil }
+        let network: NetworkId = account[account.startIndex] & 0x01 == 1 ? .mainnet : .testnet
+        guard network != expected else { return nil }
+        return ValidationError(
+            kind: kind,
+            fieldPath: fieldPath,
+            message: "\(what) \(account.toHex) has network \(network) but the expected network is \(expected).",
+            hint: "Use a reward account of the \(expected) network."
+        )
     }
 }

@@ -1,12 +1,13 @@
 import BigInt
 import Foundation
 import SwiftCardanoCore
+import SwiftCardanoUPLC
 
-/// Validates collateral inputs whenever Plutus redeemers are present.
+/// Validates collateral inputs.
 ///
-/// Checks:
-/// - Collateral is present when scripts are being executed
+/// Checks, the first for every transaction and the rest for one with redeemers:
 /// - Collateral does not exceed `maxCollateralInputs`
+/// - Collateral is present when scripts are being executed
 /// - Total collateral ADA ≥ `fee × collateralPercentage / 100`
 /// - Collateral inputs are not locked by scripts (must be key-payment credentials)
 /// - Warns if collateral is declared but no redeemers are present
@@ -22,13 +23,28 @@ public struct CollateralRule: ValidationRule {
     ) throws -> [ValidationError] {
 
         let body = transaction.transactionBody
-        let witnesses = transaction.transactionWitnessSet
-        let hasRedeemers = witnesses.redeemers != nil
+        // The ledger goes by whether there is one, not by whether the field is there.
+        let hasRedeemers = !PhaseTwo.redeemers(of: transaction).isEmpty
 
-        let collateralInputs = body.collateral
-        let collateralCount = collateralInputs?.count ?? 0
+        // Collateral is a set: an input listed twice is there once.
+        var listed = Set<InputReference>()
+        let collateral = (body.collateral?.asList ?? []).enumerated().filter {
+            listed.insert(InputReference($0.element)).inserted
+        }
+        let collateralCount = collateral.count
 
         var issues: [ValidationError] = []
+
+        // Too many collateral inputs. The ledger counts them with or without scripts.
+        if collateralCount > protocolParams.maxCollateralInputs {
+            issues.append(ValidationError(
+                kind: .tooManyCollateralInputs,
+                fieldPath: "transaction_body.collateral",
+                message: "Transaction provides \(collateralCount) collateral inputs but the "
+                    + "maximum allowed is \(protocolParams.maxCollateralInputs).",
+                hint: "Reduce the number of collateral inputs to at most \(protocolParams.maxCollateralInputs)."
+            ))
+        }
 
         if !hasRedeemers {
             if collateralCount > 0 {
@@ -53,67 +69,48 @@ public struct CollateralRule: ValidationRule {
             )]
         }
 
-        // Too many collateral inputs
-        if collateralCount > protocolParams.maxCollateralInputs {
-            issues.append(ValidationError(
-                kind: .tooManyCollateralInputs,
-                fieldPath: "transaction_body.collateral",
-                message: "Transaction provides \(collateralCount) collateral inputs but the "
-                    + "maximum allowed is \(protocolParams.maxCollateralInputs).",
-                hint: "Reduce the number of collateral inputs to at most \(protocolParams.maxCollateralInputs)."
-            ))
-        }
-
         // Check that collateral inputs are not locked by a script
-        if let inputs = collateralInputs {
-            let resolvedMap: [String: TransactionOutput] = Dictionary(
-                uniqueKeysWithValues: context.resolvedInputs.map { utxo in
-                    ("\(utxo.input.transactionId)#\(utxo.input.index)", utxo.output)
+        for (i, input) in collateral {
+            let key = "\(input.transactionId)#\(input.index)"
+            if let resolved = context.output(of: input) {
+                let isScriptAddress: Bool
+                switch resolved.address.addressType {
+                case .scriptNone, .scriptKey, .scriptScript, .scriptPointer:
+                    isScriptAddress = true
+                default:
+                    isScriptAddress = false
                 }
-            )
-            // ListOrNonEmptyOrderedSet requires .asList to iterate
-            for (i, input) in inputs.asList.enumerated() {
-                let key = "\(input.transactionId)#\(input.index)"
-                if let resolved = resolvedMap[key] {
-                    let isScriptAddress: Bool
-                    switch resolved.address.addressType {
-                    case .scriptNone, .scriptKey, .scriptScript, .scriptPointer:
-                        isScriptAddress = true
-                    default:
-                        isScriptAddress = false
-                    }
-                    if isScriptAddress {
-                        issues.append(ValidationError(
-                            kind: .collateralLockedByScript,
-                            fieldPath: "transaction_body.collateral[\(i)]",
-                            message: "Collateral input \(key) is locked by a script. "
-                                + "Collateral must come from a key-payment-credential address.",
-                            hint: "Replace this collateral input with one from a regular key-based address."
-                        ))
-                    }
-
-                    // Warn if collateral input uses a staking-only address (no payment part).
-                    // Collateral should come from a payment address (keyNone / scriptNone /
-                    // keyKey / scriptKey / etc.), not a pure staking address (noneKey / noneScript).
-                    let isRewardAddress: Bool
-                    switch resolved.address.addressType {
-                    case .noneKey, .noneScript:
-                        isRewardAddress = true
-                    default:
-                        isRewardAddress = false
-                    }
-                    if isRewardAddress {
-                        issues.append(ValidationError(
-                            kind: .collateralUsesRewardAddress,
-                            fieldPath: "transaction_body.collateral[\(i)]",
-                            message: "Collateral input \(key) uses a reward (staking) address. "
-                                + "Collateral should come from a payment address.",
-                            hint: "Use a UTxO at a payment address (key-hash or script-hash) as collateral.",
-                            isWarning: true
-                        ))
-                    }
-
+                if isScriptAddress {
+                    issues.append(ValidationError(
+                        kind: .collateralLockedByScript,
+                        fieldPath: "transaction_body.collateral[\(i)]",
+                        message: "Collateral input \(key) is locked by a script. "
+                            + "Collateral must come from a key-payment-credential address.",
+                        hint: "Replace this collateral input with one from a regular key-based address."
+                    ))
                 }
+
+                // Warn if collateral input uses a staking-only address (no payment part).
+                // Collateral should come from a payment address (keyNone / scriptNone /
+                // keyKey / scriptKey / etc.), not a pure staking address (noneKey / noneScript).
+                let isRewardAddress: Bool
+                switch resolved.address.addressType {
+                case .noneKey, .noneScript:
+                    isRewardAddress = true
+                default:
+                    isRewardAddress = false
+                }
+                if isRewardAddress {
+                    issues.append(ValidationError(
+                        kind: .collateralUsesRewardAddress,
+                        fieldPath: "transaction_body.collateral[\(i)]",
+                        message: "Collateral input \(key) uses a reward (staking) address. "
+                            + "Collateral should come from a payment address.",
+                        hint: "Use a UTxO at a payment address (key-hash or script-hash) as collateral.",
+                        isWarning: true
+                    ))
+                }
+
             }
         }
 
@@ -123,19 +120,13 @@ public struct CollateralRule: ValidationRule {
         let minCollateral = (feeShare + 99) / 100
 
         // Compute total supplied collateral lovelace (from resolved inputs minus return)
-        if !context.resolvedInputs.isEmpty, let inputs = collateralInputs {
-            let resolvedMap: [String: TransactionOutput] = Dictionary(
-                uniqueKeysWithValues: context.resolvedInputs.map { utxo in
-                    ("\(utxo.input.transactionId)#\(utxo.input.index)", utxo.output)
-                }
-            )
-
+        if !context.resolvedInputs.isEmpty || !context.missingInputRefs.isEmpty {
             // A collateral input that cannot be resolved — routinely an
             // already-spent one, or any backend that returns only unspent
             // UTxOs — leaves the net collateral unknown, so it is not checked
             // rather than reported short. TransactionLimitsRule reports it.
-            let resolvedCollateral = inputs.asList.compactMap { resolvedMap["\($0.transactionId)#\($0.index)"] }
-            if resolvedCollateral.count != inputs.asList.count {
+            let resolvedCollateral = collateral.compactMap { context.output(of: $0.element) }
+            if resolvedCollateral.count != collateralCount {
                 issues.append(ValidationError(
                     kind: .cannotCheckCollateral,
                     fieldPath: "transaction_body.collateral",
@@ -175,11 +166,8 @@ public struct CollateralRule: ValidationRule {
                 // Net collateral must be ADA-only.
                 // Sum the MultiAsset across all collateral inputs, then subtract the return.
                 var netMultiAsset = MultiAsset([:])
-                for input in inputs.asList {
-                    let key = "\(input.transactionId)#\(input.index)"
-                    if let resolved = resolvedMap[key] {
-                        netMultiAsset = netMultiAsset + resolved.amount.multiAsset
-                    }
+                for resolved in resolvedCollateral {
+                    netMultiAsset = netMultiAsset + resolved.amount.multiAsset
                 }
                 if let ret = body.collateralReturn {
                     netMultiAsset = netMultiAsset - ret.amount.multiAsset
@@ -194,39 +182,6 @@ public struct CollateralRule: ValidationRule {
                             + "The net collateral value must be ADA-only.",
                         hint: "Add or adjust the collateral return to sweep all native tokens, "
                             + "leaving only ADA as net collateral."
-                    ))
-                }
-            }
-        }
-
-        // Collateral return address must be a key-payment address (not script-locked)
-        if let ret = body.collateralReturn {
-            switch ret.address.addressType {
-            case .scriptNone, .scriptKey, .scriptScript, .scriptPointer:
-                issues.append(ValidationError(
-                    kind: .collateralLockedByScript,
-                    fieldPath: "transaction_body.collateral_return",
-                    message: "Collateral return address is locked by a script. "
-                        + "Collateral return must go to a key-payment-credential address.",
-                    hint: "Use a regular key-based address for the collateral return output."
-                ))
-            default:
-                break
-            }
-        }
-
-        // Collateral return min-ADA check
-        if let ret = body.collateralReturn {
-            if let retBytes = try? ret.toCBORData() {
-                let minAda = BigInt(protocolParams.utxoCostPerByte) * BigInt(160 + retBytes.count)
-                if ret.amount.coin < minAda {
-                    issues.append(ValidationError(
-                        kind: .collateralReturnTooSmall,
-                        fieldPath: "transaction_body.collateral_return.amount",
-                        message: "Collateral return contains \(ret.amount.coin) lovelace, which is below "
-                            + "the minimum \(minAda) lovelace required for its size "
-                            + "(\(retBytes.count) bytes, utxoCostPerByte=\(protocolParams.utxoCostPerByte)).",
-                        hint: "Increase the ADA in the collateral return to at least \(minAda) lovelace."
                     ))
                 }
             }

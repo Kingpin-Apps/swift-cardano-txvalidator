@@ -1,13 +1,20 @@
+import BigInt
 import Foundation
 import SwiftCardanoCore
 
 /// Validates structural transaction-level size and composition limits.
 ///
-/// Checks (all structural — no chain state required):
+/// Checks (structural, but for the inputs' UTxOs):
 /// - Input set must be non-empty
 /// - Serialised CBOR size must not exceed `maxTxSize`
 /// - Total declared execution units must not exceed `maxTxExecutionUnits`
-/// - A reference input must not also appear in the spending input set
+/// - A reference input must not also appear in the spending input set (protocol
+///   versions 9 and 10)
+/// - Every spending, collateral and reference input must be in the UTxO set, and
+///   not be spent, as far as the context tells
+/// - No input may be listed twice (Conway on)
+/// - Reference scripts on spending and reference inputs must not add up to more than
+///   the ledger allows (Conway on)
 public struct TransactionLimitsRule: ValidationRule {
     public let name = "transactionLimits"
 
@@ -53,26 +60,27 @@ public struct TransactionLimitsRule: ValidationRule {
 
         // 3. Total declared execution units must not exceed maxTxExecutionUnits
         if let redeemers = witnesses.redeemers {
-            var totalMem: Int64 = 0
-            var totalSteps: Int64 = 0
+            // A redeemer may declare any 64-bit number, so the sum may not fit one.
+            var totalMem = BigInt(0)
+            var totalSteps = BigInt(0)
 
             switch redeemers {
             case .list(let list):
                 for r in list {
                     if let eu = r.exUnits {
-                        totalMem  += eu.mem
-                        totalSteps += eu.steps
+                        totalMem  += BigInt(eu.mem)
+                        totalSteps += BigInt(eu.steps)
                     }
                 }
             case .map(let map):
                 for rv in map.dictionary.values {
-                    totalMem  += rv.exUnits.mem
-                    totalSteps += rv.exUnits.steps
+                    totalMem  += BigInt(rv.exUnits.mem)
+                    totalSteps += BigInt(rv.exUnits.steps)
                 }
             }
 
-            let maxMem   = protocolParams.maxTxExecutionUnits.memory
-            let maxSteps = protocolParams.maxTxExecutionUnits.steps
+            let maxMem   = BigInt(protocolParams.maxTxExecutionUnits.memory)
+            let maxSteps = BigInt(protocolParams.maxTxExecutionUnits.steps)
 
             if totalMem > maxMem || totalSteps > maxSteps {
                 issues.append(ValidationError(
@@ -87,8 +95,10 @@ public struct TransactionLimitsRule: ValidationRule {
             }
         }
 
-        // 4. Reference inputs must not overlap with spending inputs
-        if let refInputs = body.referenceInputs {
+        // 4. Reference inputs must not overlap with spending inputs. The ledger
+        //    asks this at protocol versions 9 and 10 only.
+        let major = protocolParams.protocolVersion.major
+        if major > 8, major < 11, let refInputs = body.referenceInputs {
             let spendingKeys = Set(body.inputs.asArray.map { "\($0.transactionId)#\($0.index)" })
             for (i, refInput) in refInputs.asList.enumerated() {
                 let key = "\(refInput.transactionId)#\(refInput.index)"
@@ -97,24 +107,55 @@ public struct TransactionLimitsRule: ValidationRule {
                         kind: .referenceInputOverlapsWithInput,
                         fieldPath: "transaction_body.reference_inputs[\(i)]",
                         message: "Reference input \(key) is also listed as a spending input.",
-                        hint: "An input can appear in either the spending set or the reference set, not both."
+                        hint: "At protocol versions 9 and 10 an input can appear in either the spending set or the reference set, not both."
                     ))
                 }
             }
         }
 
-        // 5. Bad inputs — spending inputs that are not in the resolved UTxO set
-        if !context.resolvedInputs.isEmpty {
-            let resolvedKeys = Set(context.resolvedInputs.map {
-                "\($0.input.transactionId)#\($0.input.index)"
-            })
-            for (i, input) in body.inputs.asArray.enumerated() {
+        // 5. Every input the transaction names, in any set, has to be in the
+        //    UTxO set. The context tells which were looked up and are not
+        //    there, and which are spent. A context that says neither but
+        //    resolved some inputs was to resolve them all.
+        let missing = Set(context.missingInputRefs.map(InputReference.init))
+        let spent = Set(context.spentInputRefs.map(InputReference.init))
+        let conway = (context.era ?? .conway) >= .conway
+        let sets: [(name: String, path: String, inputs: [TransactionInput])] = [
+            ("Spending", "inputs", body.inputs.asArray),
+            ("Collateral", "collateral", body.collateral?.asList ?? []),
+            ("Reference", "reference_inputs", body.referenceInputs?.asList ?? []),
+        ]
+        for set in sets {
+            var listed = Set<InputReference>()
+            for (i, input) in set.inputs.enumerated() {
                 let key = "\(input.transactionId)#\(input.index)"
-                if !resolvedKeys.contains(key) {
+                let reference = InputReference(input)
+                let path = "transaction_body.\(set.path)[\(i)]"
+                guard listed.insert(reference).inserted else {
+                    if conway {
+                        issues.append(ValidationError(
+                            kind: .badInput,
+                            fieldPath: path,
+                            message: "\(set.name) input \(key) is listed more than once, "
+                                + "which the ledger refuses from Conway on.",
+                            hint: "List each input once."
+                        ))
+                    }
+                    continue
+                }
+                if spent.contains(reference) {
+                    issues.append(ValidationError(
+                        kind: .inputAlreadySpent,
+                        fieldPath: path,
+                        message: "\(set.name) input \(key) has already been spent on-chain.",
+                        hint: "Remove this input or replace it with a current unspent UTxO."
+                    ))
+                } else if context.output(of: input) == nil,
+                    missing.contains(reference) || !context.resolvedInputs.isEmpty {
                     issues.append(ValidationError(
                         kind: .badInput,
-                        fieldPath: "transaction_body.inputs[\(i)]",
-                        message: "Spending input \(key) does not exist in the UTxO set "
+                        fieldPath: path,
+                        message: "\(set.name) input \(key) does not exist in the UTxO set "
                             + "or has already been spent.",
                         hint: "Remove this input or provide the correct UTxO."
                     ))
@@ -131,16 +172,14 @@ public struct TransactionLimitsRule: ValidationRule {
         //    before "#2", CBOR ordering does not). Checking this properly
         //    needs the raw transaction bytes, which rules are not given.
 
-        // 7. Reference scripts total size must not exceed maxReferenceScriptsSize (Conway+)
-        //    Sum over all resolved UTxOs that carry an inline script.
-        if let maxRefSize = protocolParams.maxReferenceScriptsSize {
-            var totalRefScriptBytes = 0
-            for utxo in context.resolvedInputs {
-                if let inlineScript = utxo.output.script,
-                   let scriptBytes = try? scriptData(of: inlineScript) {
-                    totalRefScriptBytes += scriptBytes.count
-                }
-            }
+        // 7. The reference scripts on the spending and reference inputs must not
+        //    add up to more than the ledger allows (Conway on). The limit is a
+        //    constant of the ledger, so it holds when the parameters leave it
+        //    out. The ledger does not ask it of a transaction marked invalid.
+        if transaction.valid, conway {
+            let maxRefSize = protocolParams.maxReferenceScriptsSize ?? 204_800
+            let totalRefScriptBytes = try TransactionScripts.scriptSources(of: body, in: context.resolvedInputs)
+                .reduce(0) { try $0 + ($1.output.script.map(TransactionScripts.size) ?? 0) }
             if totalRefScriptBytes > maxRefSize {
                 issues.append(ValidationError(
                     kind: .maximumTransactionSizeExceeded,
@@ -153,21 +192,5 @@ public struct TransactionLimitsRule: ValidationRule {
         }
 
         return issues
-    }
-}
-
-// MARK: - Helpers
-
-/// Return the raw bytes of a script type for size calculations.
-private func scriptData(of script: ScriptType) throws -> Data {
-    switch script {
-    case .nativeScript(let ns):
-        return try ns.toCBORData()
-    case .plutusV1Script(let s):
-        return s.data
-    case .plutusV2Script(let s):
-        return s.data
-    case .plutusV3Script(let s):
-        return s.data
     }
 }

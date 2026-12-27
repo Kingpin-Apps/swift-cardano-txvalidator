@@ -13,6 +13,12 @@ public struct WithdrawalView: Sendable, Codable, Equatable {
     /// `key` or `script`: what the reward credential is.
     public let credentialKind: String
     public let lovelace: UInt64
+
+    init(_ account: RewardAccount, _ coin: Coin) {
+        rewardAddress = (try? Address(from: .bytes(account)).toBech32()) ?? account.toHex
+        credentialKind = (account.first ?? 0) & 0x10 != 0 ? "script" : "key"
+        lovelace = coin
+    }
 }
 
 /// A certificate.
@@ -34,6 +40,10 @@ public struct CertificateView: Sendable, Codable, Equatable {
     public let deposit: Int64?
     public let anchorURL: String?
     public let anchorHash: String?
+    /// What else it says: for a pool registration who gets the rewards, the
+    /// owners, pledge, cost, margin, VRF key, relays and metadata; for a
+    /// genesis delegation the keys; for instantaneous rewards who gets what.
+    public var details: [FieldView]? = nil
 }
 
 /// A governance vote.
@@ -62,12 +72,19 @@ public struct ProposalView: Sendable, Codable, Equatable {
     public let returnAddress: String
     public let anchorURL: String
     public let anchorHash: String
+    /// Whom a treasury withdrawal pays, and how much.
+    public var treasuryWithdrawals: [WithdrawalView]? = nil
+    /// What else the action says: the previous action, the guardrails script,
+    /// each parameter it changes, the protocol version, the committee members it
+    /// adds and removes, or the constitution.
+    public var details: [FieldView]? = nil
 }
 
 /// A datum in the witness set.
 public struct DatumView: Sendable, Codable, Equatable {
-    /// Blake2b-256 of its CBOR, hex.
+    /// The hash the ledger knows it by, hex: Blake2b-256 of its bytes as written.
     public let hash: String
+    /// Its bytes as written in the transaction.
     public let cborHex: String
 }
 
@@ -108,29 +125,35 @@ enum DetailViews {
     }
 
     static func withdrawals(_ body: TransactionBody) -> [WithdrawalView] {
-        body.withdrawals?.data.map { account, coin in
-            let address = (try? Address(from: .bytes(account)).toBech32()) ?? account.toHex
-            let isScript = (account.first ?? 0) & 0x10 != 0
-            return WithdrawalView(rewardAddress: address, credentialKind: isScript ? "script" : "key", lovelace: coin)
-        } ?? []
+        orderedAccounts(body.withdrawals).map { WithdrawalView($0, body.withdrawals?.data[$0] ?? 0) }
     }
 
-    static func certificates(_ body: TransactionBody) -> [CertificateView] {
-        (body.certificates?.asList ?? []).enumerated().map { index, certificate in
-            certificateView(index: index, certificate)
+    static func certificates(_ body: TransactionBody) throws -> [CertificateView] {
+        try (body.certificates?.asList ?? []).enumerated().map { index, certificate in
+            try certificateView(index: index, certificate)
         }
     }
 
-    static func certificateView(index: Int, _ certificate: Certificate) -> CertificateView {
+    static func certificateView(index: Int, _ certificate: Certificate) throws -> CertificateView {
+        /// A deposit is any ledger coin, which may not fit.
+        func deposit(_ coin: Coin) throws -> Int64 {
+            guard let value = Int64(exactly: coin) else {
+                throw TxValidatorError.malformedCBOR(
+                    "Certificate \(index) states a deposit of \(coin) lovelace, more than there can be")
+            }
+            return value
+        }
         func view(
             _ kind: String, _ summary: String, credential: CredentialType? = nil, pool: PoolKeyHash? = nil,
-            drep: DRep? = nil, deposit: Int64? = nil, anchor: Anchor? = nil
+            drep: DRep? = nil, deposit: Int64? = nil, anchor: Anchor? = nil,
+            details: [FieldView]? = nil
         ) -> CertificateView {
             CertificateView(
                 index: index, kind: kind, summary: summary,
                 credential: credential.map(Self.credential), pool: pool?.payload.toHex,
                 drep: drep.map { "\($0)" }, deposit: deposit,
-                anchorURL: anchor.map { "\($0.anchorUrl)" }, anchorHash: anchor?.anchorDataHash.payload.toHex
+                anchorURL: anchor.map { "\($0.anchorUrl)" }, anchorHash: anchor?.anchorDataHash.payload.toHex,
+                details: details
             )
         }
         switch certificate {
@@ -142,17 +165,25 @@ enum DetailViews {
             return view("stakeDelegation", "Delegate stake to a pool", credential: c.stakeCredential.credential, pool: c.poolKeyHash)
         case .poolRegistration(let c):
             let p = c.poolParams
-            return view("poolRegistration", "Register or update a pool (pledge \(p.pledge), cost \(p.cost))", pool: p.poolOperator)
+            return view("poolRegistration", "Register or update a pool (pledge \(p.pledge), cost \(p.cost))", pool: p.poolOperator,
+                        details: poolDetails(p))
         case .poolRetirement(let c):
             return view("poolRetirement", "Retire a pool at epoch \(c.epoch)", pool: c.poolKeyHash)
-        case .genesisKeyDelegation:
-            return view("genesisKeyDelegation", "Delegate a genesis key")
-        case .moveInstantaneousRewards:
-            return view("moveInstantaneousRewards", "Move instantaneous rewards")
+        case .genesisKeyDelegation(let c):
+            return view("genesisKeyDelegation", "Delegate a genesis key", details: [
+                FieldView(path: "genesisHash", value: c.genesisHash.payload.toHex),
+                FieldView(path: "genesisDelegateHash", value: c.genesisDelegateHash.payload.toHex),
+                FieldView(path: "vrfKeyHash", value: c.vrfKeyHash.payload.toHex),
+            ])
+        case .moveInstantaneousRewards(let c):
+            return view("moveInstantaneousRewards", "Move instantaneous rewards", details: [
+                FieldView(path: "source", value: "\(c.moveInstantaneousRewards.source)"),
+                FieldView(path: "target", value: "\(c.moveInstantaneousRewards.target)"),
+            ])
         case .register(let c):
-            return view("register", "Register a stake credential", credential: c.stakeCredential.credential, deposit: Int64(c.coin))
+            return view("register", "Register a stake credential", credential: c.stakeCredential.credential, deposit: try deposit(c.coin))
         case .unregister(let c):
-            return view("unregister", "Deregister a stake credential", credential: c.stakeCredential.credential, deposit: -Int64(c.coin))
+            return view("unregister", "Deregister a stake credential", credential: c.stakeCredential.credential, deposit: try -deposit(c.coin))
         case .voteDelegate(let c):
             return view("voteDelegate", "Delegate votes to a DRep", credential: c.stakeCredential.credential, drep: c.drep)
         case .stakeVoteDelegate(let c):
@@ -160,13 +191,13 @@ enum DetailViews {
                         credential: c.stakeCredential.credential, pool: c.poolKeyHash, drep: c.drep)
         case .stakeRegisterDelegate(let c):
             return view("stakeRegisterDelegate", "Register and delegate stake to a pool",
-                        credential: c.stakeCredential.credential, pool: c.poolKeyHash, deposit: Int64(c.coin))
+                        credential: c.stakeCredential.credential, pool: c.poolKeyHash, deposit: try deposit(c.coin))
         case .voteRegisterDelegate(let c):
             return view("voteRegisterDelegate", "Register and delegate votes to a DRep",
-                        credential: c.stakeCredential.credential, drep: c.drep, deposit: Int64(c.coin))
+                        credential: c.stakeCredential.credential, drep: c.drep, deposit: try deposit(c.coin))
         case .stakeVoteRegisterDelegate(let c):
             return view("stakeVoteRegisterDelegate", "Register, delegate stake to a pool and votes to a DRep",
-                        credential: c.stakeCredential.credential, pool: c.poolKeyHash, drep: c.drep, deposit: Int64(c.coin))
+                        credential: c.stakeCredential.credential, pool: c.poolKeyHash, drep: c.drep, deposit: try deposit(c.coin))
         case .authCommitteeHot(let c):
             return view("authCommitteeHot", "Authorize a committee hot key (hot \(Self.credential(c.committeeHotCredential.credential)))",
                         credential: c.committeeColdCredential.credential)
@@ -175,12 +206,47 @@ enum DetailViews {
                         credential: c.committeeColdCredential.credential, anchor: c.anchor)
         case .registerDRep(let c):
             return view("registerDRep", "Register as a DRep", credential: c.drepCredential.credential,
-                        deposit: Int64(c.coin), anchor: c.anchor)
+                        deposit: try deposit(c.coin), anchor: c.anchor)
         case .unRegisterDRep(let c):
-            return view("unRegisterDRep", "Retire as a DRep", credential: c.drepCredential.credential, deposit: -Int64(c.coin))
+            return view("unRegisterDRep", "Retire as a DRep", credential: c.drepCredential.credential, deposit: try -deposit(c.coin))
         case .updateDRep(let c):
             return view("updateDRep", "Update a DRep's metadata", credential: c.drepCredential.credential, anchor: c.anchor)
         }
+    }
+
+    private static func poolDetails(_ pool: PoolParams) -> [FieldView] {
+        let account = pool.rewardAccount.payload
+        var details = [
+            FieldView(
+                path: "rewardAccount", value: (try? Address(from: .bytes(account)).toBech32()) ?? account.toHex,
+                raw: account.toHex),
+            FieldView(path: "pledge", value: "\(pool.pledge)"),
+            FieldView(path: "cost", value: "\(pool.cost)"),
+            FieldView(path: "margin", value: "\(pool.margin.numerator)/\(pool.margin.denominator)"),
+            FieldView(path: "vrfKeyHash", value: pool.vrfKeyHash.payload.toHex),
+        ]
+        details += pool.poolOwners.asArray.enumerated().map {
+            FieldView(path: "owners[\($0)]", value: $1.payload.toHex)
+        }
+        details += (pool.relays ?? []).enumerated().map { index, relay in
+            let value = switch relay {
+            case .singleHostAddr(let host):
+                [host.ipv4?.description, host.ipv6?.description, host.port.map { "port \($0)" }]
+                    .compactMap { $0 }.joined(separator: ", ")
+            case .singleHostName(let host):
+                [host.dnsName, host.port.map { "port \($0)" }].compactMap { $0 }.joined(separator: ", ")
+            case .multiHostName(let host):
+                host.dnsName ?? ""
+            }
+            return FieldView(path: "relays[\(index)]", value: value)
+        }
+        if let metadata = pool.poolMetadata {
+            if let url = metadata.url { details.append(FieldView(path: "metadata.url", value: "\(url)")) }
+            if let hash = metadata.poolMetadataHash {
+                details.append(FieldView(path: "metadata.hash", value: hash.payload.toHex))
+            }
+        }
+        return details
     }
 
     static func voterRole(_ voter: Voter) -> (role: String, credential: String) {
@@ -223,31 +289,87 @@ enum DetailViews {
 
     static func proposals(_ body: TransactionBody) -> [ProposalView] {
         (body.proposalProcedures?.elementsOrdered ?? []).enumerated().map { index, proposal in
-            let type: String
-            switch proposal.govAction {
-            case .parameterChangeAction: type = "parameterChange"
-            case .hardForkInitiationAction: type = "hardForkInitiation"
-            case .treasuryWithdrawalsAction: type = "treasuryWithdrawals"
-            case .noConfidence: type = "noConfidence"
-            case .updateCommittee: type = "updateCommittee"
-            case .newConstitution: type = "newConstitution"
-            case .infoAction: type = "info"
+            var withdrawals: [WithdrawalView]?
+            if case .treasuryWithdrawalsAction(let action) = proposal.govAction {
+                withdrawals = action.withdrawals.sorted { $0.key.lexicographicallyPrecedes($1.key) }
+                    .map { WithdrawalView($0.key, $0.value) }
             }
             return ProposalView(
-                index: index, actionType: type, deposit: proposal.deposit,
+                index: index, actionType: proposal.govAction.type.rawValue, deposit: proposal.deposit,
                 returnAddress: proposal.rewardAccount.toHex,
                 anchorURL: "\(proposal.anchor.anchorUrl)",
-                anchorHash: proposal.anchor.anchorDataHash.payload.toHex
+                anchorHash: proposal.anchor.anchorDataHash.payload.toHex,
+                treasuryWithdrawals: withdrawals,
+                details: actionDetails(proposal.govAction)
             )
         }
     }
 
-    static func datums(_ witnesses: TransactionWitnessSet) -> [DatumView] {
-        (witnesses.plutusData?.asList ?? []).compactMap { datum -> DatumView? in
-            guard let cbor = try? datum.toCBORData() else { return nil }
-            let hash = (try? Utils.blake2b256(cbor))?.toHex ?? ""
-            return DatumView(hash: hash, cborHex: cbor.toHex)
+    private static func actionDetails(_ action: GovAction) -> [FieldView]? {
+        var details: [FieldView] = []
+        if let previous = action.previousAction {
+            details.append(FieldView(path: "previousAction", value: govActionId(previous)))
         }
+        func add(guardrails: PolicyHash?) {
+            if let guardrails { details.append(FieldView(path: "guardrailsScript", value: guardrails.payload.toHex)) }
+        }
+        switch action {
+        case .parameterChangeAction(let a):
+            add(guardrails: a.policyHash)
+            details += parameters(a.protocolParamUpdate, path: "parameters")
+        case .treasuryWithdrawalsAction(let a):
+            add(guardrails: a.policyHash)
+        case .hardForkInitiationAction(let a):
+            let version = [a.protocolVersion.major, a.protocolVersion.minor].map { $0.map { "\($0)" } ?? "?" }
+            details.append(FieldView(path: "protocolVersion", value: version.joined(separator: ".")))
+        case .updateCommittee(let a):
+            details += a.coldCredentials.map { credential($0.credential) }.sorted()
+                .map { FieldView(path: "remove", value: $0) }
+            details += a.credentialEpochs.map { (credential($0.key.credential), $0.value) }.sorted { $0.0 < $1.0 }
+                .map { FieldView(path: "add", value: "\($0.0) until epoch \($0.1)") }
+            details.append(FieldView(path: "quorum", value: "\(a.interval.numerator)/\(a.interval.denominator)"))
+        case .newConstitution(let a):
+            details.append(FieldView(path: "constitution.url", value: "\(a.constitution.anchor.anchorUrl)"))
+            details.append(FieldView(
+                path: "constitution.hash", value: a.constitution.anchor.anchorDataHash.payload.toHex))
+            details.append(FieldView(
+                path: "constitution.guardrailsScript", value: a.constitution.scriptHash?.payload.toHex ?? "none"))
+        case .noConfidence, .infoAction:
+            break
+        }
+        return details.isEmpty ? nil : details
+    }
+
+    /// Every parameter an update sets, by its name in ``ProtocolParamUpdate``.
+    static func parameters(_ update: ProtocolParamUpdate, path: String) -> [FieldView] {
+        Mirror(reflecting: update).children.compactMap { name, value in
+            let value = Mirror(reflecting: value)
+            guard let name, value.displayStyle == .optional, let set = value.children.first?.value else { return nil }
+            let text = if let interval = set as? UnitInterval {
+                "\(interval.numerator)/\(interval.denominator)"
+            } else {
+                "\(set)"
+            }
+            return FieldView(path: "\(path).\(name)", value: text)
+        }
+    }
+
+    /// The parameter update of an era before Conway: who proposes which values.
+    static func update(_ update: Update?) -> [FieldView]? {
+        guard let update else { return nil }
+        let proposed = update.proposedprotocolParamUpdates.data
+            .map { (key: $0.key.payload.toHex, update: $0.value) }.sorted { $0.key < $1.key }
+        return [FieldView(path: "epoch", value: "\(update.epoch)")]
+            + proposed.flatMap { parameters($0.update, path: $0.key) }
+    }
+
+    static func datums(_ witnesses: TransactionWitnessSet) throws -> [DatumView] {
+        // The hash is of the bytes as written, which an encoding of the decoded
+        // datum need not repeat.
+        guard let hashes = try witnesses.plutusDataHashes(), let items = try witnesses.plutusDataItemsCBOR() else {
+            return []
+        }
+        return zip(hashes, items).map { DatumView(hash: $0.payload.toHex, cborHex: $1.toHex) }
     }
 
     static func scripts(_ witnesses: TransactionWitnessSet) -> [ScriptView] {
@@ -316,12 +438,17 @@ enum DetailViews {
     /// credentials, then by hash — which a `reward` redeemer's index counts
     /// through.
     static func orderedWithdrawals(_ withdrawals: Withdrawals?) -> [String] {
+        orderedAccounts(withdrawals).map { account in (try? Address(from: .bytes(account)).toBech32()) ?? account.toHex }
+    }
+
+    /// The accounts of ``orderedWithdrawals(_:)`` as their bytes.
+    static func orderedAccounts(_ withdrawals: Withdrawals?) -> [RewardAccount] {
         (withdrawals?.data.keys.map { $0 } ?? []).sorted { lhs, rhs in
             let lhsScript = (lhs.first ?? 0) & 0x10 != 0
             let rhsScript = (rhs.first ?? 0) & 0x10 != 0
             if lhsScript != rhsScript { return lhsScript }
             return lhs.dropFirst().lexicographicallyPrecedes(rhs.dropFirst())
-        }.map { account in (try? Address(from: .bytes(account)).toBech32()) ?? account.toHex }
+        }
     }
 
     /// Voters in the ledger's order — committee, then DReps, then pools;
