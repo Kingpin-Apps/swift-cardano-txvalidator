@@ -160,7 +160,7 @@ let json = try report.toJSON()
 | `BalanceRule` | `Σ(inputs) + mint + Σ(withdrawals) + Σ(refunds) = Σ(outputs) + fee + Σ(deposits) + donation`, for ada and every native asset; deposits, refunds and withdrawals |
 | `CollateralRule` | Collateral presence, count ≤ max, ADA ≥ fee × collateralPercentage, no script-locked collateral |
 | `ScriptIntegrityRule` | `scriptDataHash = Blake2b256(redeemers ‖ datums ‖ language_views)` — needs `resolvedInputs` to see reference scripts |
-| `ValidityIntervalRule` | `validityStart ≤ currentSlot < ttl` |
+| `ValidityIntervalRule` | `validityStart ≤ currentSlot < ttl`; with Plutus scripts, `ttl` is before the forecast horizon |
 | `RequiredSignersRule` | Every required signer key hash has a matching vkey witness |
 | `WitnessRule` | A script for everything that needs one, native script (multisig/timelock) evaluation, datums, a redeemer for each script that runs, nothing left over |
 | `ScriptWellFormednessRule` | Plutus scripts in the witness set and in outputs decode under the protocol version |
@@ -340,6 +340,8 @@ Every `ValidationError` carries:
 | Kind | Description |
 |---|---|
 | `outsideValidityInterval` | `currentSlot` is outside `[validityStart, ttl)` |
+| `outsideForecast` | The transaction runs Plutus scripts and its `ttl` is past the ledger's forecast horizon (1.5 to 6.5 days ahead on mainnet) |
+| `cannotCheckForecast` | Warning — the horizon is not known: pass `forecast` in the context (not needed on mainnet) |
 
 **Witnesses**
 

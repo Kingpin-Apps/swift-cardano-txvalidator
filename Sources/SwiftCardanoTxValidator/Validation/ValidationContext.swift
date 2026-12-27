@@ -25,6 +25,12 @@ public struct ValidationContext: Sendable {
     /// If `nil`, the validity interval is not checked.
     public let currentSlot: UInt64?
 
+    /// What tells how far ahead the ledger knows when a slot happens, used by
+    /// `ValidityIntervalRule`. On mainnet it is known without being given.
+    /// If `nil`, a warning says that the TTL of a transaction that runs a
+    /// Plutus script was not checked against it.
+    public let forecast: ForecastParameters?
+
     /// The network the transaction is intended for.
     /// If `nil`, the outputs are only checked against each other.
     public let network: NetworkId?
@@ -109,7 +115,8 @@ public struct ValidationContext: Sendable {
         lookupFailures: [String] = [],
         missingInputRefs: [TransactionInput] = [],
         guardrailsScript: GuardrailsScript? = nil,
-        vrfKeysInUse: Set<String>? = nil
+        vrfKeysInUse: Set<String>? = nil,
+        forecast: ForecastParameters? = nil
     ) {
         var outputs: [InputReference: TransactionOutput] = [:]
         self.resolvedInputs = resolvedInputs.filter { utxo in
@@ -122,6 +129,7 @@ public struct ValidationContext: Sendable {
         self.spentInputRefs = spentInputRefs
         self.missingInputRefs = missingInputRefs
         self.currentSlot = currentSlot
+        self.forecast = forecast ?? (network == .mainnet ? .mainnet : nil)
         self.network = network
         self.accountContexts = accountContexts
         self.poolContexts = poolContexts

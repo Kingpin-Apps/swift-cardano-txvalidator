@@ -22,6 +22,9 @@ public struct ValidationError: Sendable, Codable, Equatable {
         case collateralUsesRewardAddress  // warning
         case scriptDataHashMismatch
         case outsideValidityInterval
+        /// The transaction runs a Plutus script and its TTL is too far ahead
+        /// for the ledger to say when it is.
+        case outsideForecast
         case missingRequiredSigner
         case missingVKeyWitness
         case extraneousSignature
@@ -151,6 +154,7 @@ public struct ValidationError: Sendable, Codable, Equatable {
         case cannotCheckProposal  // warning
         case cannotCheckVote  // warning
         case cannotCheckValidityFlag  // warning
+        case cannotCheckForecast  // warning
         /// A script was not run, for want of chain data or because the
         /// transaction is too large. Not a warning, as nothing says it passes.
         case scriptsNotEvaluated
@@ -176,6 +180,7 @@ public struct ValidationError: Sendable, Codable, Equatable {
             case .collateralUsesRewardAddress: return "Collateral Uses Reward Address"
             case .scriptDataHashMismatch: return "Script Data Hash Mismatch"
             case .outsideValidityInterval: return "Outside Validity Interval"
+            case .outsideForecast: return "Outside Forecast"
             case .missingRequiredSigner: return "Missing Required Signer"
             case .missingVKeyWitness: return "Missing Verification Key witness"
             case .extraneousSignature: return "Extraneous Signature"
@@ -269,6 +274,7 @@ public struct ValidationError: Sendable, Codable, Equatable {
             case .cannotCheckProposal: return "Proposal Not Checked"
             case .cannotCheckVote: return "Vote Not Checked"
             case .cannotCheckValidityFlag: return "Validity Flag Not Checked"
+            case .cannotCheckForecast: return "Forecast Horizon Not Checked"
             case .scriptsNotEvaluated: return "Scripts Not Evaluated"
             case .malformedCBOR: return "Malformed CBOR"
             case .unknown: return "Unknown"
@@ -320,7 +326,7 @@ extension ValidationError {
         case .cannotCheckScriptDataHash, .cannotCheckUnusedWitnesses, .cannotCheckStakeDeregistrationRefund,
             .cannotCheckDRepDeregistrationRefund, .cannotCheckBalance, .cannotCheckCollateral, .chainLookupFailed,
             .cannotCheckWithdrawal, .cannotCheckCertificate, .cannotCheckProposal, .cannotCheckVote,
-            .cannotCheckValidityFlag, .scriptsNotEvaluated:
+            .cannotCheckValidityFlag, .cannotCheckForecast, .scriptsNotEvaluated:
             return true
         // As warnings these say that the script may be on an unresolved input.
         case .missingScript, .missingRedeemer:

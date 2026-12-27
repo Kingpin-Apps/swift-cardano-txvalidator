@@ -41,6 +41,16 @@ public struct ValidityFlagRule: ValidationRule {
 }
 
 extension TransactionScripts {
+    /// Whether anything needs a script that is known to be a Plutus one.
+    var runsKnownPlutus: Bool {
+        purposes.contains {
+            switch script($0.scriptHash) {
+            case .plutusV1Script, .plutusV2Script, .plutusV3Script: true
+            case .nativeScript, nil: false
+            }
+        }
+    }
+
     /// Whether anything needs a script that is not known to be a native one.
     var needsPlutus: Bool {
         purposes.contains {

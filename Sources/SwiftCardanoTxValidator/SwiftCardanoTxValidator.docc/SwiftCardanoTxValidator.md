@@ -89,6 +89,7 @@ if report.isValid {
 
 ### Chain-State Context Types
 
+- ``ForecastParameters``
 - ``AccountInputContext``
 - ``PoolInputContext``
 - ``DRepInputContext``

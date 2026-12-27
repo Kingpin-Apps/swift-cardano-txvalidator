@@ -1,6 +1,7 @@
 import Foundation
 import SwiftCardanoCore
 import SwiftCardanoChain
+import SwiftCardanoUPLC
 
 extension ValidationContext {
 
@@ -10,6 +11,7 @@ extension ValidationContext {
     /// - ``resolvedInputs`` — UTxOs for all spending, collateral, and reference inputs
     /// - ``currentSlot`` — last block slot number
     /// - ``network`` — network identifier
+    /// - ``forecast`` — from the chain's genesis parameters, for a transaction with a TTL and redeemers
     /// - ``currentEpoch`` — current epoch number
     /// - ``era`` — the chain's current era, clamped to the eras the transaction
     ///   could belong to (``SwiftCardanoCore/Transaction/possibleEras``)
@@ -92,6 +94,20 @@ extension ValidationContext {
         // What could not be looked up, so that a rule does not take it as absent.
         let subjects = TransactionSubjects(body, network: network)
         var unavailable: [(subject: Subject, key: String)] = []
+
+        // MARK: - Forecast
+
+        var forecast: ForecastParameters?
+        if body.ttl != nil, !PhaseTwo.redeemers(of: transaction).isEmpty {
+            do {
+                if let timeline = try await chainContext.slotTimeline() {
+                    forecast = ForecastParameters(
+                        genesis: try await chainContext.genesisParameters(), timeline: timeline)
+                }
+            } catch where network != .mainnet {
+                lookupFailures.append("genesis parameters: \(error)")
+            } catch {}  // Mainnet's are known.
+        }
 
         // MARK: - Account Contexts
 
@@ -266,7 +282,8 @@ extension ValidationContext {
             currentEpoch: UInt64(max(0, epoch)),
             era: era,
             lookupFailures: lookupFailures,
-            missingInputRefs: missingInputRefs
+            missingInputRefs: missingInputRefs,
+            forecast: forecast
         ).with(unavailable: unavailable)
     }
 }

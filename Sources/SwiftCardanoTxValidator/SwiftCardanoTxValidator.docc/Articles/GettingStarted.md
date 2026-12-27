@@ -71,7 +71,7 @@ import SwiftCardanoCore
 let context = ValidationContext(
     resolvedInputs: myUTxOs,      // [UTxO] — the inputs being spent
     currentSlot: 42_000_000,      // UInt64 — required for validity interval checks
-    network: .mainnet,            // NetworkId — required for address network checks
+    network: .testnet,            // NetworkId — required for address network checks
     // Optional chain-state for full Conway validation:
     accountContexts: accountContexts,       // [AccountInputContext]
     poolContexts: poolContexts,             // [PoolInputContext]
@@ -79,7 +79,9 @@ let context = ValidationContext(
     govActionContexts: govActionContexts,   // [GovActionInputContext]
     currentCommitteeMembers: ccMembers,     // [CommitteeInputContext]
     currentEpoch: 500,
-    era: .conway
+    era: .conway,
+    forecast: .preprod                      // ForecastParameters — how far ahead a TTL may be;
+                                            // not needed on mainnet
 )
 
 let report = try await validator.validatePhase1(

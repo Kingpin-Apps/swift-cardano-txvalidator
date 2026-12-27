@@ -311,6 +311,20 @@ Phase-1 errors are produced by the built-in ``Phase1Validator`` rules and any cu
 - **Cause:** `currentSlot` falls outside `[validityStart, ttl)`. Either the transaction has expired or its validity start has not yet been reached.
 - **Fix:** Resubmit with an updated TTL, or wait until the validity start is reached.
 
+#### `outsideForecast`
+
+- **Rule:** ``ValidityIntervalRule``
+- **Field path:** `transaction_body.ttl`
+- **Cause:** The transaction runs a Plutus script and its TTL is at or past the ledger's forecast horizon: the first epoch boundary at least `3k/f` slots after the last block. A script sees the TTL as a time, and the ledger does not say when a slot past the horizon is. A node refuses the transaction with `TimeTranslationPastHorizon`, before it runs any script. On mainnet the horizon is 1.5 to 6.5 days ahead. An Alonzo transaction has no such limit, nor has one without Plutus scripts.
+- **Fix:** Rebuild with a TTL before the slot the message names.
+
+#### `cannotCheckForecast` *(warning)*
+
+- **Rule:** ``ValidityIntervalRule``
+- **Field path:** `transaction_body.ttl`
+- **Cause:** The transaction runs a Plutus script and has a TTL, and ``ValidationContext/forecast`` is not known. Only mainnet's is known without being given.
+- **Fix:** Give the context ``ForecastParameters/preprod``, ``ForecastParameters/preview`` or the chain's own, or build it with ``ValidationContext/from(transaction:chainContext:)``.
+
 ---
 
 ### Witness Errors

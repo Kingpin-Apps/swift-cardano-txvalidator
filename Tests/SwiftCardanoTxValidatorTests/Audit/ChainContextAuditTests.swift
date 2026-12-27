@@ -11,6 +11,7 @@ struct StubChainContext: ChainContext, @unchecked Sendable {
 
     let parameters: ProtocolParameters
     var timeline: SlotTimeline?
+    var genesis: GenesisParameters?
     var currentEpoch = 100
     var utxos: [UTxO] = []
     var accounts: ((Address) throws -> [StakeAddressInfo])?
@@ -32,7 +33,10 @@ struct StubChainContext: ChainContext, @unchecked Sendable {
     var type: ContextType { .offline }
     var networkId: NetworkId { .testnet }
     func protocolParameters() async throws -> ProtocolParameters { parameters }
-    func genesisParameters() async throws -> GenesisParameters { throw Unavailable() }
+    func genesisParameters() async throws -> GenesisParameters {
+        guard let genesis else { throw Unavailable() }
+        return genesis
+    }
     func slotTimeline() async throws -> SlotTimeline? { timeline }
     func epoch() async throws -> Int { currentEpoch }
     func era() async throws -> Era? { .conway }
