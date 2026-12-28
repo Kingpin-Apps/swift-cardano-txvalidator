@@ -71,7 +71,9 @@ extension ScriptPurpose {
                 fieldPath: "transaction_body.withdrawals"))
         }
 
-        for (index, voter) in (body.votingProcedures.map(DetailViews.orderedVoters) ?? []).enumerated() {
+        // Typed on its own line: Swift before 6.4 does not infer it inside the loop's pattern.
+        let voters: [Voter] = body.votingProcedures.map(DetailViews.orderedVoters) ?? []
+        for (index, voter) in voters.enumerated() {
             switch voter.credential {
             case .constitutionalCommitteeHotScriptHash(let hash), .drepScriptHash(let hash):
                 purposes.append(ScriptPurpose(
