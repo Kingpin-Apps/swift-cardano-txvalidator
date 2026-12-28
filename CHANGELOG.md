@@ -1,3 +1,17 @@
+## 0.7.0 (2026-12-28)
+
+### BREAKING CHANGE
+
+- isValid is about errors only and no longer false for
+warnings. Several kinds that were warnings are errors, as the ledger
+refuses them, and there are new kinds.
+
+### Fix
+
+- refuse a script transaction that ends past the forecast horizon
+- resolve the findings of the 0.6.5 security audit
+- require swift-cardano-uplc 0.9.0
+
 ## 0.6.5 (2026-11-18)
 
 ### Fix
