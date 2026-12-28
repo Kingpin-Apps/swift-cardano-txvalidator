@@ -278,8 +278,16 @@ struct ValueAuditTests {
 /// The CRC-32 that a Byron address carries.
 private enum Checksum32 {
     static func crc32(_ data: Data) -> UInt32 {
-        ~data.reduce(~UInt32(0)) { crc, byte in
-            (0..<8).reduce(crc ^ UInt32(byte)) { value, _ in value & 1 == 1 ? (value >> 1) ^ 0xEDB8_8320 : value >> 1 }
+        // In steps: Swift 6.3 takes too long to check this as one expression.
+        var crc = UInt32.max
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                let isOdd = crc & 1 == 1
+                crc >>= 1
+                if isOdd { crc ^= 0xEDB8_8320 }
+            }
         }
+        return ~crc
     }
 }
