@@ -1,3 +1,9 @@
+## 0.7.1 (2026-12-28)
+
+### Fix
+
+- build with Swift 6.3
+
 ## 0.7.0 (2026-12-28)
 
 ### BREAKING CHANGE
