@@ -38,7 +38,7 @@ Add the package to your `Package.swift`:
 dependencies: [
     .package(
         url: "https://github.com/Kingpin-Apps/swift-cardano-txvalidator.git",
-        from: "0.4.0"
+        from: "0.7.0"
     ),
 ],
 targets: [
