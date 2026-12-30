@@ -152,7 +152,7 @@ enum DetailViews {
                 index: index, kind: kind, summary: summary,
                 credential: credential.map(Self.credential), pool: pool?.payload.toHex,
                 drep: drep.map { "\($0)" }, deposit: deposit,
-                anchorURL: anchor.map { "\($0.anchorUrl)" }, anchorHash: anchor?.anchorDataHash.payload.toHex,
+                anchorURL: anchor.map { $0.anchorUrl.text }, anchorHash: anchor?.anchorDataHash.payload.toHex,
                 details: details
             )
         }
@@ -241,7 +241,7 @@ enum DetailViews {
             return FieldView(path: "relays[\(index)]", value: value)
         }
         if let metadata = pool.poolMetadata {
-            if let url = metadata.url { details.append(FieldView(path: "metadata.url", value: "\(url)")) }
+            if let url = metadata.url { details.append(FieldView(path: "metadata.url", value: url.text)) }
             if let hash = metadata.poolMetadataHash {
                 details.append(FieldView(path: "metadata.hash", value: hash.payload.toHex))
             }
@@ -280,7 +280,7 @@ enum DetailViews {
                 }
                 return VoteView(
                     voterRole: role, voter: credential, govActionId: govActionId(id), vote: vote,
-                    anchorURL: procedure.anchor.map { "\($0.anchorUrl)" },
+                    anchorURL: procedure.anchor.map { $0.anchorUrl.text },
                     anchorHash: procedure.anchor?.anchorDataHash.payload.toHex
                 )
             }
@@ -297,7 +297,7 @@ enum DetailViews {
             return ProposalView(
                 index: index, actionType: proposal.govAction.type.rawValue, deposit: proposal.deposit,
                 returnAddress: proposal.rewardAccount.toHex,
-                anchorURL: "\(proposal.anchor.anchorUrl)",
+                anchorURL: proposal.anchor.anchorUrl.text,
                 anchorHash: proposal.anchor.anchorDataHash.payload.toHex,
                 treasuryWithdrawals: withdrawals,
                 details: actionDetails(proposal.govAction)
@@ -329,7 +329,7 @@ enum DetailViews {
                 .map { FieldView(path: "add", value: "\($0.0) until epoch \($0.1)") }
             details.append(FieldView(path: "quorum", value: "\(a.interval.numerator)/\(a.interval.denominator)"))
         case .newConstitution(let a):
-            details.append(FieldView(path: "constitution.url", value: "\(a.constitution.anchor.anchorUrl)"))
+            details.append(FieldView(path: "constitution.url", value: a.constitution.anchor.anchorUrl.text))
             details.append(FieldView(
                 path: "constitution.hash", value: a.constitution.anchor.anchorDataHash.payload.toHex))
             details.append(FieldView(

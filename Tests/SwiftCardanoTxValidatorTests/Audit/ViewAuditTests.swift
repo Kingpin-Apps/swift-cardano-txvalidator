@@ -160,4 +160,22 @@ struct ViewAuditTests {
         #expect(open.transactionView.possibleEras.contains("babbage"))
         #expect(!open.transactionView.possibleEras.contains("conway"))
     }
+
+    @Test("An anchor's address is shown as written")
+    func anchorURLs() throws {
+        let anchor = try Make.anchor()
+        var votes = VotingProcedures()
+        votes[Voter(credential: .drepScriptHash(Make.script(4))), Make.action(0xAB)] = VotingProcedure(
+            vote: .yes, anchor: anchor)
+        let body = try Make.body {
+            $0.votingProcedures = votes
+            $0.proposalProcedures = NonEmptyOrderedSet([try Make.proposal(.newConstitution(
+                NewConstitution(id: nil, constitution: Constitution(anchor: anchor, scriptHash: nil))))])
+        }
+        #expect(DetailViews.votes(body).map(\.anchorURL) == ["https://example.com"])
+        let proposal = try #require(DetailViews.proposals(body).first)
+        #expect(proposal.anchorURL == "https://example.com")
+        let url = proposal.details?.first { $0.path == "constitution.url" }?.value
+        #expect(url == "https://example.com")
+    }
 }
