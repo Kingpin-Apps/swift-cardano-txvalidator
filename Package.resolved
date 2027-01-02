@@ -1,5 +1,5 @@
 {
-  "originHash" : "cc0ff5b8bdafd974a6e0000226c020017c95d0dc247803c1ab25a3cb84d5fc90",
+  "originHash" : "6b40186fe9262c39bf60ad476865c4a79d24179250cdca2f3ceeeaebb40a2fb5",
   "pins" : [
     {
       "identity" : "base32",
@@ -150,8 +150,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Kingpin-Apps/swift-cardano-chain.git",
       "state" : {
-        "revision" : "447c50576297c1c61a4cd159c1745dc1c5811c2d",
-        "version" : "0.20.1"
+        "revision" : "16a3d4755b507dda8eca2771886f76dd7a48f078",
+        "version" : "0.20.3"
       }
     },
     {
@@ -159,8 +159,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Kingpin-Apps/swift-cardano-core.git",
       "state" : {
-        "revision" : "6262a7cc44dcb74575a426abe44b5c0e157cb42b",
-        "version" : "0.12.1"
+        "revision" : "039eac59d87e3652a54cc8483b45d0734b251903",
+        "version" : "0.13.1"
       }
     },
     {
@@ -168,8 +168,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Kingpin-Apps/swift-cardano-network.git",
       "state" : {
-        "revision" : "5aab90113e4ced67454228a5cfdedfd68386d74d",
-        "version" : "2.0.0"
+        "revision" : "b709c874abb5d1d390f0739848efbc91e555315a",
+        "version" : "2.0.1"
       }
     },
     {
@@ -177,8 +177,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Kingpin-Apps/swift-cardano-uplc.git",
       "state" : {
-        "revision" : "93bd0373cd20df3ec7f0eb17c9b8a9ff62034273",
-        "version" : "0.10.0"
+        "revision" : "e2f241f22a856d1929a918493fd6a026e2d99cab",
+        "version" : "0.10.1"
       }
     },
     {
@@ -393,8 +393,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Kingpin-Apps/swift-ogmios.git",
       "state" : {
-        "revision" : "19a1d90156953483f8f696cbff31363bd1bbe1b5",
-        "version" : "0.5.0"
+        "revision" : "7a4cc1e7176b80f702cfe6abecbafff0a8c72898",
+        "version" : "0.5.1"
       }
     },
     {
@@ -465,8 +465,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Kingpin-Apps/swift-utxorpc.git",
       "state" : {
-        "revision" : "2871591bde59caf4f924ab6e4c6058e00f93f7ad",
-        "version" : "0.1.2"
+        "revision" : "ea798b3c34be96440f91dee1798ead8c3ac53013",
+        "version" : "0.1.3"
       }
     },
     {
