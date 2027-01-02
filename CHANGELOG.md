@@ -1,3 +1,9 @@
+## 0.7.3 (2027-01-01)
+
+### Fix
+
+- **deps**: require swift-cardano-core 0.13.1, swift-cardano-uplc 0.10.1 and swift-cardano-chain 0.20.3
+
 ## 0.7.2 (2026-12-30)
 
 ### Fix
